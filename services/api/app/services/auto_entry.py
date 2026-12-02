@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.db.session import SessionLocal
 from app.services import market, memecoins
 
@@ -114,6 +115,8 @@ def update_auto_entry_config(params: dict[str, Any]) -> dict[str, Any]:
         if "mode" in params and params["mode"]:
             m = str(params["mode"]).upper()
             if m in ("PAPER", "LIVE"):
+                if m == "LIVE" and not getattr(settings, "live_trading_enabled", False):
+                    raise ValueError("LIVE trading dikunci (SOFIA_LIVE_TRADING_ENABLED=false).")
                 _STATE["mode"] = m
 
         if "target_source" in params and params["target_source"]:
@@ -128,6 +131,9 @@ def start_auto_entry(params: Optional[dict[str, Any]] = None, db: Optional[Sessi
         _load_persisted_state()
         if params:
             update_auto_entry_config(params)
+
+        if str(_STATE.get("mode", "PAPER")).upper() == "LIVE" and not getattr(settings, "live_trading_enabled", False):
+            raise ValueError("LIVE trading dikunci (SOFIA_LIVE_TRADING_ENABLED=false).")
 
         # Check if already reached max entries
         if _STATE["total_entries_count"] >= _STATE["max_entries"]:
@@ -348,8 +354,17 @@ def _execute_auto_entry_tick_inner(db: Session) -> dict[str, Any]:
                 )
                 _save_persisted_state()
             return {"status": "RUNNING", "action": "blocked_by_security_shield", "reason": reason}
-    except Exception:
-        pass
+    except Exception as audit_exc:
+        reason = f"Gagal memverifikasi audit rug/honeypot on-chain (fail-closed): {audit_exc}"
+        with _LOCK:
+            _append_log(
+                "SECURITY",
+                pick_sym,
+                f"[ANTI-HONEYPOT] Entry {pick_sym} DIBATALKAN (fail-closed): {reason}",
+                "danger",
+            )
+            _save_persisted_state()
+        return {"status": "RUNNING", "action": "blocked_by_security_shield", "reason": reason}
 
     # Execute Entry Snipe
     try:
@@ -439,15 +454,17 @@ def trigger_manual_scan_tick(db: Session) -> dict[str, Any]:
 
 
 def compute_profit_potential(token: dict[str, Any]) -> dict[str, Any]:
-    """Compute calculated profit potential score (0-100), grade, upside, and catalyst drivers."""
+    """Compute calculated profit potential score (0-100), grade, objective orderflow metrics, and catalyst drivers."""
     score = 52.0
-    catalysts = []
+    catalysts: list[str] = []
 
     # 1. Buy pressure vs sell pressure
     buys = float(token.get("buys_5m") or 0)
     sells = float(token.get("sells_5m") or 0)
-    if (buys + sells) > 0:
-        buy_ratio = buys / (buys + sells)
+    total_txs_5m = buys + sells
+    buy_ratio_pct = round((buys / total_txs_5m) * 100.0, 1) if total_txs_5m > 0 else 0.0
+    if total_txs_5m > 0:
+        buy_ratio = buys / total_txs_5m
         diff = (buy_ratio - 0.5) * 40.0
         score += diff
         if buy_ratio >= 0.65:
@@ -476,11 +493,6 @@ def compute_profit_potential(token: dict[str, Any]) -> dict[str, Any]:
     elif chg_24h < 0:
         score -= min(35.0, abs(chg_24h) * 0.8)
 
-    # Koin yang sudah jatuh / dump tidak boleh mendapat skor potensi tinggi
-    if market.is_dumped_or_dead_coin(token) or token.get("signal_tag") == "AVOID_DUMP":
-        score = min(score, 40.0)
-        catalysts = ["⛔ Tren Turun / Tekanan Jual"]
-
     # 3. Volume to liquidity turnover
     vol = float(token.get("volume_24h") or token.get("volume_5m") or 0)
     liq = max(500.0, float(token.get("liquidity") or 500.0))
@@ -489,36 +501,73 @@ def compute_profit_potential(token: dict[str, Any]) -> dict[str, Any]:
         score += min(12.0, vol_liq_ratio * 1.8)
         catalysts.append(f"Vol/Liq {vol_liq_ratio:.1f}x Tinggi")
 
-    # 4. Smart Money Degens & GMGN tracking
+    # 4. Orderflow Microstructure & Anti-Volume-Bot analysis
+    vol_5m = float(token.get("volume_5m") or 0.0)
+    avg_tx_usd = round(vol_5m / total_txs_5m, 2) if total_txs_5m > 0 and vol_5m > 0 else 0.0
+    mcap = float(token.get("market_cap") or 0.0)
+    liq_mcap_ratio_pct = round((liq / mcap) * 100.0, 1) if mcap > 0 else 0.0
+
+    wash_trading_suspected = bool(
+        (total_txs_5m >= 50 and 0 < avg_tx_usd < 15.0)
+        or (vol_liq_ratio >= 20.0 and liq < 10000.0)
+    )
+    if wash_trading_suspected:
+        score -= 18.0
+        catalysts.insert(0, "⚠️ Indikasi Volume Bot / Wash Trading")
+
+    if mcap > 0:
+        if liq_mcap_ratio_pct >= 12.0:
+            score += 6.0
+        elif liq_mcap_ratio_pct < 3.0:
+            score -= 12.0
+
+    # dex_paid disimpan informasional saja (bukan sinyal masuk / tidak menambah profit_score)
+    dex_paid_flag = bool(token.get("dex_paid", False))
+
+    # 5. Smart Money Degens & GMGN tracking
     degens = int(token.get("gmgn_smart_degens") or 0)
     if degens > 0:
         score += min(16.0, degens * 3.5)
         catalysts.append(f"{degens} Smart Money Terdeteksi")
 
-    # 5. Bonding curve stage
+    # 6. Bonding curve stage
     curve_pct = float(token.get("bonding_curve_pct") or 0)
     if 50.0 <= curve_pct < 95.0:
         score += 8.0
         catalysts.append(f"Bonding Curve {curve_pct:.0f}% (Akumulasi Aktif)")
 
-    final_score = int(max(38, min(99, round(score))))
+    # Koin yang sudah jatuh / dump tidak boleh mendapat skor potensi tinggi
+    if market.is_dumped_or_dead_coin(token) or token.get("signal_tag") == "AVOID_DUMP":
+        score = min(score, 25.0)
+        catalysts = ["⛔ Tren Turun / Tekanan Jual"] + (
+            ["⚠️ Indikasi Volume Bot / Wash Trading"] if wash_trading_suspected else []
+        )
+
+    final_score = int(max(0, min(100, round(score))))
 
     if final_score >= 85:
         grade = "A+"
-        label = "Super Cuan"
-        upside = "3x - 10x Potential"
+        label = "Sinyal Sangat Kuat"
     elif final_score >= 75:
         grade = "A"
-        label = "Peluang Tinggi"
-        upside = "2x - 5x Potential"
+        label = "Momentum Kuat"
     elif final_score >= 65:
         grade = "B+"
         label = "Potensial"
-        upside = "50% - 150% Scalp"
-    else:
+    elif final_score >= 50:
         grade = "B"
         label = "Moderat"
-        upside = "20% - 50% Momentum"
+    elif final_score >= 35:
+        grade = "C"
+        label = "Lemah"
+    elif final_score >= 20:
+        grade = "D"
+        label = "Risiko Tinggi"
+    else:
+        grade = "F"
+        label = "Hindari / Dump"
+
+    metric_summary = f"Liq/MCap {liq_mcap_ratio_pct:.1f}% • Vol/Liq {vol_liq_ratio:.1f}x • Buy {buy_ratio_pct:.0f}%"
 
     if not catalysts:
         catalysts = ["Volume Aktif di DEX", "Likuiditas Terverifikasi"]
@@ -527,8 +576,16 @@ def compute_profit_potential(token: dict[str, Any]) -> dict[str, Any]:
         "profit_score": final_score,
         "profit_grade": grade,
         "profit_label": label,
-        "estimated_upside": upside,
+        "estimated_upside": metric_summary,
         "catalysts": catalysts[:3],
+        "orderflow_metrics": {
+            "buy_ratio_pct": buy_ratio_pct,
+            "avg_tx_usd": avg_tx_usd,
+            "vol_liq_ratio": round(vol_liq_ratio, 2),
+            "liq_mcap_ratio_pct": liq_mcap_ratio_pct,
+            "wash_trading_suspected": wash_trading_suspected,
+            "dex_paid": dex_paid_flag,
+        },
     }
 
 
@@ -673,6 +730,7 @@ def get_scanned_memecoins(
             "profit_label": profit_meta["profit_label"],
             "estimated_upside": profit_meta["estimated_upside"],
             "catalysts": profit_meta["catalysts"],
+            "orderflow_metrics": profit_meta["orderflow_metrics"],
             # Safety metrics
             "safety_score": safety_score,
             "composite_score": composite_score,
@@ -771,8 +829,17 @@ def execute_single_token_auto_entry(
                 )
                 _save_persisted_state()
             return {"success": False, "error": f"Diblokir Anti-Honeypot Shield: {reason}"}
-    except Exception:
-        pass
+    except Exception as audit_exc:
+        reason = f"Gagal memverifikasi audit rug/honeypot on-chain (fail-closed): {audit_exc}"
+        with _LOCK:
+            _append_log(
+                "SECURITY",
+                token_symbol,
+                f"[ANTI-HONEYPOT] 1-Klik Auto Entry {token_symbol} DIBATALKAN (fail-closed): {reason}",
+                "danger",
+            )
+            _save_persisted_state()
+        return {"success": False, "error": f"Diblokir Anti-Honeypot Shield: {reason}"}
 
     try:
         snipe_res = memecoins.execute_snipe(

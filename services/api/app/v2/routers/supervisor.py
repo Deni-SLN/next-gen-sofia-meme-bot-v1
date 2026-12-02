@@ -3,6 +3,8 @@ FastAPI Router for SOFIA MEME BOT V2 Trade Supervisor.
 Satisfies PRD Section 8 (Trade Supervisor) & Section 13 (Supervisor API).
 """
 
+import hmac
+import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, Query, HTTPException
@@ -10,6 +12,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, desc, func
 from sqlalchemy.orm import Session
 
+from app.core.security import get_current_user
 from app.db.session import get_db
 from app.v2.ai.orchestrator import orchestrator
 from app.v2.agents.registry import agent_registry
@@ -20,7 +23,7 @@ from app.v2.core.position_state_machine import position_state_machine
 from app.v2.core.conflict_resolver import conflict_resolver
 from app.v2.services.live_executor import V2LiveExecutor
 
-router = APIRouter(tags=["V2 Trade Supervisor"])
+router = APIRouter(tags=["V2 Trade Supervisor"], dependencies=[Depends(get_current_user)])
 
 
 class KillSwitchRequest(BaseModel):
@@ -213,7 +216,7 @@ def recover_positions_from_db(
 
 class AuthorizeLiveRequest(BaseModel):
     authority: str = "DSLN Capital CEO"
-    confirmation_code: str = "DSLN-LIVE-AUTHORIZATION-CONFIRMED"
+    confirmation_code: str
 
 
 class RevokeLiveRequest(BaseModel):
@@ -264,6 +267,9 @@ def authorize_live_deployment(req: AuthorizeLiveRequest):
     """
     Unlocks Controlled LIVE Trading (requires valid confirmation code).
     """
+    expected_code = os.environ.get("SOFIA_LIVE_CONFIRM_CODE", "").strip()
+    if not expected_code or not hmac.compare_digest((req.confirmation_code or "").strip(), expected_code):
+        raise HTTPException(status_code=403, detail="Invalid or unconfigured confirmation code for LIVE authorization.")
     try:
         return V2LiveExecutor.authorize_live_deployment(
             authority=req.authority,

@@ -567,11 +567,21 @@ def start_bot(
     max_open_positions: int | None = None,
     slippage_pct: float | None = None,
 ) -> BotState:
-    from app.services import live_engine
+    from app.core.config import settings
+    from app.services import live_engine, solana_trader
 
     norm_mode = (mode or "PAPER").strip().upper()
     if norm_mode not in ("PAPER", "LIVE"):
         norm_mode = "PAPER"
+
+    if norm_mode == "LIVE":
+        live_allowed = (
+            solana_trader.is_live_trading_allowed()
+            if hasattr(solana_trader, "is_live_trading_allowed")
+            else bool(settings.live_trading_enabled)
+        )
+        if not live_allowed:
+            raise ValueError("LIVE trading dikunci: aktifkan SOFIA_LIVE_TRADING_ENABLED=true terlebih dahulu.")
 
     _load_persisted_sniper_config()
     _load_persisted_runtime_logs()
@@ -748,7 +758,51 @@ def _run_bot_scan_tick_locked(
     force_trade: bool = False,
 ) -> dict:
     global _LAST_TICK_RESULT
-    from app.services import treasury, live_engine
+    from app.core.config import settings
+    from app.services import treasury, live_engine, solana_trader
+    try:
+        from app.services import counterfactual_log
+    except Exception:
+        counterfactual_log = None
+
+    if active_mode == "LIVE":
+        live_allowed = (
+            solana_trader.is_live_trading_allowed()
+            if hasattr(solana_trader, "is_live_trading_allowed")
+            else bool(settings.live_trading_enabled)
+        )
+        emergency_killed = (
+            bool(solana_trader.is_emergency_killed())
+            if hasattr(solana_trader, "is_emergency_killed")
+            else False
+        )
+        if not settings.live_trading_enabled or not live_allowed or emergency_killed:
+            gate_msg = (
+                "Emergency Kill Switch aktif — seluruh eksekusi LIVE dihentikan."
+                if emergency_killed
+                else "LIVE trading dikunci: aktifkan SOFIA_LIVE_TRADING_ENABLED=true terlebih dahulu."
+            )
+            _CURRENT_STAGE.update({
+                "stage": "STOPPED",
+                "stage_index": 0,
+                "target_token": None,
+                "detail": f"🔒 [LIVE GATE] {gate_msg}",
+            })
+            _append_log("SYSTEM", "SOL", "ENGINE", f"🔒 [LIVE GATE] {gate_msg}", "", "warn")
+            _save_persisted_runtime_logs()
+            return {
+                "status": state.status,
+                "mode": state.mode,
+                "strategy_mode": strat_mode,
+                "total_trades": state.total_trades or 0,
+                "sniper_config": get_sniper_config(db, mode=active_mode),
+                "current_stage": _CURRENT_STAGE,
+                "logs": _BOT_ACTIVITY_LOGS[:25],
+                "usd_idr": usd_idr,
+                "trade_executed": False,
+                "trade_action": None,
+                "daemon_telemetry": get_daemon_telemetry(),
+            }
 
     trade_executed = False
     trade_action = None
@@ -824,7 +878,7 @@ def _run_bot_scan_tick_locked(
 
     min_score = int(_SNIPER_CONFIG.get("min_safety_score", 70))
     min_liq = float(_SNIPER_CONFIG.get("min_liquidity_usd", 5000.0))
-    score_threshold = (min_score - 15) if strat_mode == "AGGRESSIVE" else (min_score - 5)
+    score_threshold = min_score
     held_symbols = {h.symbol.upper() for h in holdings}
     held_bases = {h.symbol.upper().split("/")[0] for h in holdings}
     now_ts = time.time()
@@ -864,78 +918,78 @@ def _run_bot_scan_tick_locked(
         liq_val = max(1000.0, float(c.get("liquidity", 1000.0)))
         vol_vel = min(3.0, vol_5m_val / liq_val)
         s_score = float(c.get("safety_score", 65.0))
-        degens = float(c.get("gmgn_smart_degens", 2))
+        degens = float(c.get("gmgn_smart_degens") or 0)
         return (s_score * 0.7) + (r_bs * 12.0) + (chg_5m * 1.1) + (vol_vel * 10.0) + (degens * 1.5)
 
     if strat_mode == "AGGRESSIVE":
-        # Strictly pick from brand-new non-legacy meme coins (prefer age <= max_age_mins, mcap <= max_mcap_usd, score >= score_threshold)
-        strict_fresh = [
+        # Strictly pick from brand-new non-legacy meme coins passing all AGGRESSIVE filters (no silent relaxation)
+        pool_to_pick = [
             c for c in candidates
             if _not_held(c)
             and not market.is_legacy_token(c.get("symbol") or c.get("base_symbol", ""))
             and float(c.get("age_minutes", c.get("age_hours", 1.0) * 60.0)) <= max_age_mins
             and float(c.get("market_cap", 0)) <= max_mcap_usd
-            and float(c.get("safety_score", 0)) >= score_threshold
-            and float(c.get("liquidity", 0)) >= min(min_liq, 1500.0)
+            and float(c.get("safety_score", 0)) >= min_score
+            and float(c.get("liquidity", 0)) >= min_liq
         ]
-        if not strict_fresh:
-            strict_fresh = [
-                c for c in candidates
-                if _not_held(c)
-                and not market.is_legacy_token(c.get("symbol") or c.get("base_symbol", ""))
-                and float(c.get("safety_score", 0)) >= score_threshold
-            ]
-        pool_to_pick = strict_fresh if strict_fresh else [
-            c for c in candidates if _not_held(c) and not market.is_legacy_token(c.get("symbol") or c.get("base_symbol", ""))
-        ][: min(6, len(candidates))]
     elif strat_mode == "SAFE":
         graduated_candidates = migrated + final_stretch
-        safe_pool = [
+        pool_to_pick = [
             c for c in graduated_candidates
             if _not_held(c)
             and float(c.get("safety_score", 0)) >= min_score
             and float(c.get("liquidity", 0)) >= min_liq
         ]
-        if not safe_pool:
-            safe_pool = sorted(
-                [
-                    c for c in graduated_candidates
-                    if _not_held(c)
-                    and float(c.get("safety_score", 0)) >= score_threshold
-                    and float(c.get("liquidity", 0)) >= min(min_liq * 0.5, 10000.0)
-                ],
-                key=lambda x: (float(x.get("safety_score", 0)), float(x.get("liquidity", 0))),
-                reverse=True,
-            )[:5]
-        pool_to_pick = safe_pool if safe_pool else sorted(
-            [c for c in candidates if _not_held(c)],
-            key=lambda x: (float(x.get("safety_score", 0)), float(x.get("liquidity", 0))),
-            reverse=True,
-        )[: min(5, len(candidates))]
     else:
-        eligible = [
+        pool_to_pick = [
             c for c in candidates
             if _not_held(c)
             and float(c.get("safety_score", 0)) >= min_score
             and float(c.get("liquidity", 0)) >= min_liq
         ]
-        if not eligible:
-            eligible = sorted(
-                [
-                    c for c in candidates
-                    if _not_held(c)
-                    and float(c.get("safety_score", 0)) >= score_threshold
-                    and float(c.get("liquidity", 0)) >= min(min_liq * 0.6, 3000.0)
-                ],
-                key=lambda x: (float(x.get("safety_score", 0)), float(x.get("volume_5m", 0))),
-                reverse=True,
-            )[:6]
-        pool_to_pick = eligible if eligible else [c for c in candidates if _not_held(c)][: min(8, len(candidates))]
 
     unheld_candidates = [c for c in candidates if _not_held(c)]
     has_unheld_candidate = len(unheld_candidates) > 0
     if not pool_to_pick:
-        pool_to_pick = unheld_candidates[: min(5, len(unheld_candidates))] if unheld_candidates else candidates[:1]
+        no_match_msg = (
+            f"[{active_mode} • {strat_mode}] Tidak ada kandidat lolos filter ketat "
+            f"(Min Score ≥ {min_score}, Min Liq ≥ ${min_liq:,.0f}). Tidak ada transaksi dieksekusi pada siklus ini."
+        )
+        if counterfactual_log is not None:
+            filter_reason = f"Failed strict filters (Min Score >= {min_score}, Min Liq >= ${min_liq:,.0f})"
+            for tok in (unheld_candidates or candidates)[:3]:
+                try:
+                    counterfactual_log.log_candidate_decision(
+                        tok,
+                        "REJECTED",
+                        filter_reason,
+                        strategy_mode=strat_mode,
+                    )
+                except Exception:
+                    pass
+        _CURRENT_STAGE.update({
+            "stage": "SCANNING_DEX",
+            "stage_index": 1,
+            "target_token": None,
+            "detail": no_match_msg,
+        })
+        _append_log("SCAN", "SOL", "FILTER", no_match_msg, f"0/{len(candidates)} lolos", "info")
+        _save_persisted_runtime_logs()
+        res_payload = {
+            "status": state.status,
+            "mode": state.mode,
+            "strategy_mode": strat_mode,
+            "total_trades": state.total_trades or 0,
+            "sniper_config": get_sniper_config(db, mode=active_mode),
+            "current_stage": _CURRENT_STAGE,
+            "logs": _BOT_ACTIVITY_LOGS[:25],
+            "usd_idr": usd_idr,
+            "trade_executed": False,
+            "trade_action": None,
+            "daemon_telemetry": get_daemon_telemetry(),
+        }
+        _LAST_TICK_RESULT = res_payload
+        return res_payload
 
     # Prioritize candidates with verified bullish orderflow (buys > sells & positive momentum) ranked by Alpha Score
     bullish_pool = [c for c in pool_to_pick if _has_bullish_orderflow(c)]
@@ -953,7 +1007,8 @@ def _run_bot_scan_tick_locked(
     vol_5m = pick["volume_5m"]
     score = pick["safety_score"]
     age_label = pick.get("age", "BARU")
-    gmgn_degens = pick.get("gmgn_smart_degens", 3)
+    gmgn_degens_val = pick.get("gmgn_smart_degens")
+    gmgn_degens_str = f"{gmgn_degens_val}W" if gmgn_degens_val is not None else "N/A"
 
     # Fast-track execution to stage 4 whenever AGGRESSIVE mode is active or when active holdings exist to monitor
     cur_idx = _CURRENT_STAGE.get("stage_index", 0)
@@ -972,7 +1027,7 @@ def _run_bot_scan_tick_locked(
             "target_token": sym,
             "detail": (
                 f"[{active_mode} • {tag}] Koin baru {sym} ({pick.get('launchpad', 'Pump.fun')} • CA {ca_short}) "
-                f"• Umur {age_label} • MCap ${mcap_usd:,.0f} • Liq ${liq_usd:,.0f} • GMGN Smart {gmgn_degens}W"
+                f"• Umur {age_label} • MCap ${mcap_usd:,.0f} • Liq ${liq_usd:,.0f} • GMGN Smart {gmgn_degens_str}"
             ),
         })
         _append_log(
@@ -981,24 +1036,37 @@ def _run_bot_scan_tick_locked(
             sym,
             (
                 f"[{strat_mode}] {'KOIN BARU DEXSCREENER/GMGN' if strat_mode == 'AGGRESSIVE' else 'Pool Aktif'} "
-                f"({age_label} • {pick.get('launchpad')} • CA {ca_short}) | MCap ${mcap_usd:,.0f} | Vol 5m ${vol_5m:,.0f} | GMGN {gmgn_degens}W"
+                f"({age_label} • {pick.get('launchpad')} • CA {ca_short}) | MCap ${mcap_usd:,.0f} | Vol 5m ${vol_5m:,.0f} | GMGN {gmgn_degens_str}"
             ),
             f"≈ Rp {price_idr:,.2f}",
             "info",
         )
     elif next_idx == 2:
+        top10_val = pick.get("top10_pct")
+        top10_str = f"{top10_val}%" if top10_val is not None else "N/A"
+        dev_val = pick.get("dev_holding_pct")
+        dev_str = f"{dev_val}%" if dev_val is not None else "N/A"
+        holders_val = pick.get("holders")
+        holders_str = f"{holders_val}" if holders_val is not None else "N/A"
+        mint_val = pick.get("mint_revoked")
+        mint_str = "Revoked" if mint_val is True else ("Active" if mint_val is False else "N/A")
+        lp_val = pick.get("lp_burned")
+        lp_str = "Burned" if lp_val is True else ("Unlocked" if lp_val is False else "N/A")
         _CURRENT_STAGE.update({
             "stage": "RUG_SHIELD_AUDIT",
             "stage_index": 2,
             "target_token": sym,
-            "detail": f"[{active_mode} • {strat_mode}] Memeriksa kontrak {sym} ({ca_short}): Mint/Freeze Revoked, LP Lock & Konsentrasi Top 10 Holder ({pick['top10_pct']}%)",
+            "detail": (
+                f"[{active_mode} • {strat_mode}] Memeriksa kontrak {sym} ({ca_short}): "
+                f"Mint {mint_str}, LP {lp_str}, Top 10 Holder {top10_str}, Dev {dev_str}, Holders {holders_str}"
+            ),
         })
         lvl = "success" if score >= 75 else "warn"
         _append_log(
             "AUDIT",
             chain,
             sym,
-            f"[{strat_mode}] Kontrak Bersih (Score: {score}/100) | Top10 Non-AMM: {pick['top10_pct']}% | Liq/MCap sehat",
+            f"[{strat_mode}] Audit Kontrak (Score: {score}/100) | Top10: {top10_str} | Dev: {dev_str} | Holders: {holders_str} | Mint: {mint_str} | LP: {lp_str}",
             "LOLOS FILTER" if score >= min_score else "WASPADA DUMP",
             lvl,
         )
@@ -1006,6 +1074,8 @@ def _run_bot_scan_tick_locked(
         buys = pick.get("buys_5m", 12)
         sells = pick.get("sells_5m", 5)
         chg = pick.get("price_change_5m", 0.0)
+        bc_val = pick.get("bonding_curve_pct")
+        bc_str = f"{bc_val}%" if bc_val is not None else "N/A"
         _CURRENT_STAGE.update({
             "stage": "AI_SIGNAL_SCORING",
             "stage_index": 3,
@@ -1016,7 +1086,7 @@ def _run_bot_scan_tick_locked(
             "SIGNAL",
             chain,
             sym,
-            f"[{strat_mode}] Momentum 5m {chg:+.2f}% ({buys}B/{sells}S) | Bonding Curve {pick['bonding_curve_pct']}% | GMGN Smart {gmgn_degens}W",
+            f"[{strat_mode}] Momentum 5m {chg:+.2f}% ({buys}B/{sells}S) | Bonding Curve {bc_str} | GMGN Smart {gmgn_degens_str}",
             f"MCap ${mcap_usd:,.0f}",
             "success" if chg >= 0 else "info",
         )
@@ -1066,33 +1136,28 @@ def _run_bot_scan_tick_locked(
         else:
             cfg_buy_usd = round(cfg_buy_idr / usd_idr, 4)
 
-        # 0. Clean up any legacy/base coin (e.g., BONK, PEPE, WIF, DOGE, SOL) left over in holdings
-        # so capital is freed up to snipe genuine meme coins without distorting Winrate!
-        if auto_trade:
+        # 0. Clean up any legacy/base coin (e.g., BONK, PEPE, WIF, DOGE, SOL) left over in PAPER holdings only.
+        # In LIVE mode, NEVER auto-sell pre-existing wallet holdings (protects non-bot tokens like JUP/PYTH/TRUMP/RAY).
+        if auto_trade and active_mode != "LIVE":
             for h in list(holdings):
                 if market.is_legacy_token(h.symbol):
                     try:
-                        if active_mode == "PAPER":
-                            refund_usd = float(h.quantity or 0.0) * float(h.avg_entry_price or 0.0)
-                            paper_wallet.balance = round(float(paper_wallet.balance) + refund_usd, 6)
-                            orphaned_buys = list(
-                                db.execute(
-                                    select(Trade).where(
-                                        Trade.mode == "PAPER",
-                                        Trade.symbol == h.symbol,
-                                        Trade.side == "buy",
-                                        Trade.status == "open",
-                                    )
-                                ).scalars().all()
-                            )
-                            for ob in orphaned_buys:
-                                db.delete(ob)
-                            db.delete(h)
-                            db.commit()
-                        else:
-                            cleanup_res = portfolio.sell_holding(db, h.symbol, 100.0, mode=active_mode)
-                            state.total_trades = (state.total_trades or 0) + 1
-                            db.commit()
+                        refund_usd = float(h.quantity or 0.0) * float(h.avg_entry_price or 0.0)
+                        paper_wallet.balance = round(float(paper_wallet.balance) + refund_usd, 6)
+                        orphaned_buys = list(
+                            db.execute(
+                                select(Trade).where(
+                                    Trade.mode == "PAPER",
+                                    Trade.symbol == h.symbol,
+                                    Trade.side == "buy",
+                                    Trade.status == "open",
+                                )
+                            ).scalars().all()
+                        )
+                        for ob in orphaned_buys:
+                            db.delete(ob)
+                        db.delete(h)
+                        db.commit()
                         _append_log(
                             "SNIPE",
                             "SOL",
@@ -1103,23 +1168,16 @@ def _run_bot_scan_tick_locked(
                         )
                     except Exception:
                         pass
-            if active_mode == "LIVE":
-                portfolio.sync_onchain_holdings_to_portfolio(db)
             holdings = list(db.execute(select(PortfolioHolding).where(PortfolioHolding.mode == active_mode)).scalars().all())
 
-        # 0b. Strictly enforce max_open_positions & per-trade dollar cap in PAPER simulation (and LIVE auto-trim)
-        if auto_trade and len(holdings) > max_positions:
+        # 0b. Strictly enforce max_open_positions in PAPER simulation only (never auto-liquidate pre-existing LIVE wallet tokens)
+        if auto_trade and active_mode != "LIVE" and len(holdings) > max_positions:
             for excess_h in list(holdings[max_positions:]):
                 try:
-                    if active_mode == "PAPER":
-                        refund_usd = float(excess_h.quantity or 0.0) * float(excess_h.avg_entry_price or 0.0)
-                        paper_wallet.balance = round(float(paper_wallet.balance) + refund_usd, 6)
-                        db.delete(excess_h)
-                        db.commit()
-                    else:
-                        portfolio.sell_holding(db, excess_h.symbol, 100.0, mode=active_mode)
-                        state.total_trades = (state.total_trades or 0) + 1
-                        db.commit()
+                    refund_usd = float(excess_h.quantity or 0.0) * float(excess_h.avg_entry_price or 0.0)
+                    paper_wallet.balance = round(float(paper_wallet.balance) + refund_usd, 6)
+                    db.delete(excess_h)
+                    db.commit()
                     _append_log(
                         "SNIPE",
                         "SOL",
@@ -1152,11 +1210,28 @@ def _run_bot_scan_tick_locked(
             spendable_sol_idr = avail_cash_idr
 
         # 1. Refresh live prices on existing holdings & check Auto TP / Trailing Profit / SL / Time-Stop
+        # In LIVE mode, protect pre-existing wallet holdings: only evaluate TP/SL/Time-Stop on positions actually opened by this bot.
+        bot_opened_live_symbols: set[str] | None = None
+        if active_mode == "LIVE":
+            open_live_buys = list(
+                db.execute(
+                    select(Trade.symbol).where(
+                        Trade.mode == "LIVE",
+                        Trade.side == "buy",
+                        Trade.status == "open",
+                    )
+                ).scalars().all()
+            )
+            bot_opened_live_symbols = {str(s).upper() for s in open_live_buys if s}
+
         trailing_enabled = bool(_SNIPER_CONFIG.get("trailing_stop_enabled", True))
         trailing_pct = max(1.5, float(_SNIPER_CONFIG.get("trailing_stop_pct", 3.5)))
         time_stop_sec = max(45.0, float(_SNIPER_CONFIG.get("time_stop_minutes", 20)) * 60.0)
         sold_any = False
         for h in holdings:
+            if active_mode == "LIVE" and bot_opened_live_symbols is not None:
+                if h.symbol.upper() not in bot_opened_live_symbols:
+                    continue
             pos_key = f"{active_mode}:{h.symbol.upper()}"
             if pos_key not in _HOLDING_ENTRY_TS:
                 _HOLDING_ENTRY_TS[pos_key] = now_ts
@@ -1262,7 +1337,7 @@ def _run_bot_scan_tick_locked(
                     )
 
         # 2. Auto-Snipe new token if we have sufficient spendable Cash and open positions < max_positions
-        score_threshold = (min_score - 15) if strat_mode == "AGGRESSIVE" else (min_score - 5)
+        score_threshold = min_score
         min_cash_threshold = max(2000.0, cfg_buy_idr)
         has_enough_cash = (spendable_sol_idr >= min_cash_threshold and has_enough_gas) if active_mode == "LIVE" else (avail_cash_idr >= min_cash_threshold)
 
@@ -1282,17 +1357,25 @@ def _run_bot_scan_tick_locked(
             and (force_trade or _has_bullish_orderflow(pick) or bool(bullish_pool))
         )
 
-        # 100% Genuine On-Chain Anti-Rug Gate (Validates SPL Mint Authority & Freeze Authority before entry)
+        anti_rug_skip_reason = ""
+        # 100% Genuine On-Chain Anti-Rug Gate (Fail-Closed: validates SPL Mint Authority & Freeze Authority before entry)
         if can_snipe and contract_addr:
             from app.services.token_verifier import verify_token_mint_onchain
+            req_mint = bool(_SNIPER_CONFIG.get("require_mint_revoked", True))
+            req_freeze = bool(_SNIPER_CONFIG.get("require_freeze_revoked", True))
             onchain_check = verify_token_mint_onchain(contract_addr)
-            if onchain_check.get("is_valid"):
-                if _SNIPER_CONFIG.get("require_mint_revoked", True) and not onchain_check.get("mint_revoked"):
+            if not onchain_check.get("is_valid"):
+                if req_mint or req_freeze:
                     can_snipe = False
-                    skip_reason = f"On-Chain Anti-Rug: Mint Authority masih aktif pada {contract_addr[:8]}... (Batal snipe demi keamanan dana)"
-                elif _SNIPER_CONFIG.get("require_freeze_revoked", True) and not onchain_check.get("freeze_revoked"):
+                    rpc_err = onchain_check.get("error") or "RPC tidak merespons"
+                    anti_rug_skip_reason = f"On-Chain Anti-Rug (Fail-Closed): Verifikasi RPC Mint/Freeze gagal untuk {contract_addr[:8]}... ({rpc_err})"
+            else:
+                if req_mint and not onchain_check.get("mint_revoked"):
                     can_snipe = False
-                    skip_reason = f"On-Chain Anti-Rug: Freeze Authority masih aktif pada {contract_addr[:8]}... (Risiko blacklist wallet)"
+                    anti_rug_skip_reason = f"On-Chain Anti-Rug: Mint Authority masih aktif pada {contract_addr[:8]}... (Batal snipe demi keamanan dana)"
+                elif req_freeze and not onchain_check.get("freeze_revoked"):
+                    can_snipe = False
+                    anti_rug_skip_reason = f"On-Chain Anti-Rug: Freeze Authority masih aktif pada {contract_addr[:8]}... (Risiko blacklist wallet)"
 
         if can_snipe:
             if active_mode == "LIVE":
@@ -1314,7 +1397,7 @@ def _run_bot_scan_tick_locked(
                         "slippage_pct": float(_SNIPER_CONFIG.get("slippage_pct", 1.0)),
                         "priority_fee_sol": float(_SNIPER_CONFIG.get("priority_fee_sol", 0.005)),
                         "anti_mev": bool(_SNIPER_CONFIG.get("anti_mev", True)),
-                        "force_unsafe": strat_mode == "AGGRESSIVE",
+                        "force_unsafe": False,
                         "block_legacy_tokens": True,
                         "mode": active_mode,
                         "from_bot": True,
@@ -1346,6 +1429,33 @@ def _run_bot_scan_tick_locked(
                 )
                 trade_executed = True
                 trade_action = snipe_res
+                if active_mode == "PAPER":
+                    shadow_quote = None
+                    if contract_addr:
+                        try:
+                            from app.services import token_verifier
+                            try:
+                                sol_px_shadow = float(live_engine.get_sol_price_usd() or 145.0)
+                            except Exception:
+                                sol_px_shadow = 145.0
+                            shadow_quote = token_verifier.fetch_jupiter_shadow_quote(
+                                contract_addr,
+                                notional_usd=snipe_usd,
+                                sol_price_usd=sol_px_shadow,
+                            )
+                        except Exception:
+                            shadow_quote = None
+                    if counterfactual_log is not None:
+                        try:
+                            counterfactual_log.log_candidate_decision(
+                                pick,
+                                "ACCEPTED",
+                                "Passed strict filters",
+                                strategy_mode=strat_mode,
+                                shadow_quote=shadow_quote,
+                            )
+                        except Exception:
+                            pass
             except Exception as exc:
                 _CURRENT_STAGE.update({
                     "stage": "AUTO_SNIPE_MONITOR",
@@ -1363,21 +1473,38 @@ def _run_bot_scan_tick_locked(
                 )
         elif not sold_any:
             # Diagnose exact reason why auto-snipe did not execute on this tick
-            skip_reason = ""
-            if not auto_trade:
-                skip_reason = "Saklar 'Otomatis Eksekusi Swap' nonaktif (mode monitoring saja)"
-            elif not has_enough_cash:
-                if active_mode == "LIVE":
-                    if not has_enough_gas:
-                        skip_reason = f"Gas SOL ({sol_bal:.6f} SOL) < batas cadangan aman ({needed_gas_reserve_sol:.4f} SOL). Menahan beli agar gas cukup untuk jual & tidak gantung."
+            skip_reason = anti_rug_skip_reason
+            if not skip_reason:
+                if not auto_trade:
+                    skip_reason = "Saklar 'Otomatis Eksekusi Swap' nonaktif (mode monitoring saja)"
+                elif not has_enough_cash:
+                    if active_mode == "LIVE":
+                        if not has_enough_gas:
+                            skip_reason = f"Gas SOL ({sol_bal:.6f} SOL) < batas cadangan aman ({needed_gas_reserve_sol:.4f} SOL). Menahan beli agar gas cukup untuk jual & tidak gantung."
+                        else:
+                            skip_reason = f"SOL Kas Rp {spendable_sol_idr:,.0f} < batas minimal beli Rp {min_cash_threshold:,.0f}"
                     else:
-                        skip_reason = f"SOL Kas Rp {spendable_sol_idr:,.0f} < batas minimal beli Rp {min_cash_threshold:,.0f}"
-                else:
-                    skip_reason = f"Kas Paper Rp {avail_cash_idr:,.0f} < batas minimal beli Rp {min_cash_threshold:,.0f}"
-            elif len(holdings) >= max_positions:
-                skip_reason = f"Slot open positions penuh ({len(holdings)}/{max_positions})"
-            elif score < score_threshold:
-                skip_reason = f"Skor Keamanan {score:.0f} di bawah batas minimal {score_threshold:.0f} [{strat_mode}] (Anti-Rug Guard aktif)"
+                        skip_reason = f"Kas Paper Rp {avail_cash_idr:,.0f} < batas minimal beli Rp {min_cash_threshold:,.0f}"
+                elif len(holdings) >= max_positions:
+                    skip_reason = f"Slot open positions penuh ({len(holdings)}/{max_positions})"
+                elif score < score_threshold:
+                    skip_reason = f"Skor Keamanan {score:.0f} di bawah batas minimal {score_threshold:.0f} [{strat_mode}] (Anti-Rug Guard aktif)"
+
+            if counterfactual_log is not None:
+                cf_reason = skip_reason or (
+                    "Bearish orderflow / negative 5m momentum"
+                    if not (force_trade or _has_bullish_orderflow(pick) or bool(bullish_pool))
+                    else "Skipped by sniper guard"
+                )
+                try:
+                    counterfactual_log.log_candidate_decision(
+                        pick,
+                        "REJECTED",
+                        cf_reason,
+                        strategy_mode=strat_mode,
+                    )
+                except Exception:
+                    pass
 
             ov = portfolio.get_overview(db, refresh_live_prices=True, mode=active_mode)
             holdings = list(db.execute(select(PortfolioHolding).where(PortfolioHolding.mode == active_mode)).scalars().all())
@@ -1412,7 +1539,7 @@ def _run_bot_scan_tick_locked(
                     "target_token": sym,
                     "detail": f"[{active_mode} • {strat_mode}] Kas Rp {avail_cash_idr:,.0f}. Menunggu koin lolos kriteria: {skip_reason}.",
                 })
-                if skip_reason and score < score_threshold:
+                if skip_reason and (score < score_threshold or anti_rug_skip_reason):
                     _append_log(
                         "AUDIT",
                         chain,

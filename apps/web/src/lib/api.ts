@@ -423,6 +423,8 @@ export const api = {
     }),
   getSignals: (status?: string) =>
     request<any>(`/signals${status ? `?status=${encodeURIComponent(status)}` : ''}`, { timeoutMs: 25000 }),
+  getMemeAlphaSignals: (limit: number = 12) =>
+    request<any>(`/signals/meme-alpha?limit=${limit}`, { timeoutMs: 25000 }),
   getSignalInsights: (refresh: boolean = false) =>
     request<SignalInsightsResponse>(`/signals/insights${refresh ? '?refresh=true' : ''}`, { timeoutMs: 25000 }),
   getStockInsights: (refresh: boolean = false) =>

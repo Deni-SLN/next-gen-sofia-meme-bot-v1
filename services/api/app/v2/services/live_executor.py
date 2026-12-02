@@ -10,6 +10,7 @@ Enforces multi-tier security and execution safeguards:
 7. Supervisor Kill-Switch & Emergency Circuit Breaker integration.
 """
 
+import hmac
 import os
 import time
 import logging
@@ -55,11 +56,12 @@ class V2LiveExecutor:
         return cls._live_authorized or env_auth
 
     @classmethod
-    def authorize_live_deployment(cls, authority: str = "DSLN Capital CEO", confirmation_code: str = "DSLN-LIVE-AUTHORIZATION-CONFIRMED") -> Dict[str, Any]:
+    def authorize_live_deployment(cls, authority: str = "DSLN Capital CEO", confirmation_code: str = "") -> Dict[str, Any]:
         """
         Unlocks controlled LIVE trading authorization with cryptographic confirmation code.
         """
-        if confirmation_code != "DSLN-LIVE-AUTHORIZATION-CONFIRMED":
+        expected_code = os.environ.get("SOFIA_LIVE_CONFIRM_CODE", "").strip()
+        if not expected_code or not confirmation_code or not hmac.compare_digest(confirmation_code.strip(), expected_code):
             raise ValueError("Invalid confirmation code for Phase 7 LIVE deployment authorization.")
 
         cls._live_authorized = True
@@ -163,6 +165,9 @@ class V2LiveExecutor:
         Enforces all Quality Gate criteria, pre-flight gas checks, and audit recording.
         """
         # 1. Authorization & Kill-Switch Validation
+        if not solana_trader.is_live_trading_allowed():
+            raise PermissionError("LIVE trading disabled (SOFIA_LIVE_TRADING_ENABLED != true or emergency kill active).")
+
         if not cls.is_authorized():
             raise PermissionError("Phase 7 LIVE trading is NOT authorized. Set authorization before executing on-chain.")
 
@@ -240,7 +245,7 @@ class V2LiveExecutor:
 
         # Token decimals precision conversion from on-chain mint
         from app.services.token_verifier import get_token_decimals
-        token_dec = get_token_decimals(target_token_mint, fallback=6)
+        token_dec = get_token_decimals(mint, fallback=6)
         token_qty = round(float(out_amount_raw) / (10 ** token_dec), 6)
         token_price_usd = round(trade_usd_value / max(token_qty, 0.000001), 8)
 

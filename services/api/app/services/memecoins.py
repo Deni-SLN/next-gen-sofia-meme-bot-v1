@@ -289,7 +289,7 @@ def analyze_rug_check(query: str) -> dict:
         }
 
     # Explicit detection for known high-risk test patterns (e.g. RUGDOGE/SOL)
-    if "RUG" in q or "SCAM" in q or "HONEY" in q:
+    if q in ("RUGDOGE", "RUGDOGE/SOL", "SCAMTEST", "HONEYTEST"):
         ca = "3mRQtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgRug"
         return {
             "symbol": q if "/" in q else f"{q}/SOL",
@@ -389,6 +389,14 @@ def execute_snipe(db: Session, data: dict) -> dict:
     snipe_mode = str(data.get("mode") or "PAPER").upper()
     if snipe_mode not in ("PAPER", "LIVE"):
         snipe_mode = "PAPER"
+
+    if snipe_mode == "LIVE":
+        from app.core.config import settings
+        from app.services import solana_trader
+        if not getattr(settings, "live_trading_enabled", False) or (
+            hasattr(solana_trader, "is_emergency_killed") and solana_trader.is_emergency_killed()
+        ):
+            raise ValueError("LIVE trading dikunci (SOFIA_LIVE_TRADING_ENABLED=false atau emergency kill aktif).")
 
     if data.get("from_bot"):
         from sqlalchemy import select as sa_select
@@ -521,6 +529,7 @@ def execute_snipe(db: Session, data: dict) -> dict:
     t_state = treasury.get_or_init_treasury(db, usd_idr)
     tx_hash = ""
     wallet_used_name = paper_wallet.name
+    token_dec = 6
 
     if snipe_mode == "LIVE":
         from app.services import solana_trader
@@ -671,7 +680,7 @@ def execute_snipe(db: Session, data: dict) -> dict:
     net_swap_usd = max(0.0001, amount_usd - dex_fee_usd)
     qty = round(net_swap_usd / fill_price, 6) if fill_price > 0 else 0.0
     if snipe_mode == "LIVE" and onchain_out_raw and int(onchain_out_raw) > 0:
-        cand_qty = round(int(onchain_out_raw) / 1e6, 6)
+        cand_qty = round(int(onchain_out_raw) / float(10 ** int(token_dec or 6)), 6)
         if qty > 0 and 0.88 <= (cand_qty / qty) <= 1.12:
             qty = cand_qty
     effective_entry_price = (amount_usd / qty) if qty > 0 else fill_price

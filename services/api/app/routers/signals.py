@@ -83,6 +83,18 @@ def get_crypto_insights(
     return signals.get_curated_crypto_insights(force_refresh=refresh)
 
 
+@router.get("/meme-alpha")
+def get_meme_alpha(
+    limit: int = Query(default=12, ge=1, le=50),
+    user: Optional[dict] = Depends(_get_optional_user),
+):
+    """
+    Returns real-time Meme Coin Alpha Signals from live pulse feed, DexScreener Paid status,
+    and profit-potential / orderflow scoring.
+    """
+    return signals.get_meme_alpha_signals(limit=limit)
+
+
 @router.get("")
 @router.get("/")
 def list_all_signals(

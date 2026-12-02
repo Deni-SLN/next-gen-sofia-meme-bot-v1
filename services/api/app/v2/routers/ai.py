@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger("sofia.v2.routers.ai")
 
 from app.db.session import get_db
-from app.core.security import get_current_user_optional
+from app.core.security import get_current_user
 from app.v2.ai.orchestrator import orchestrator
 from app.v2.ai.schemas import (
     EntryDecisionOutput,
@@ -140,7 +140,7 @@ def list_evaluated_candidates(
 def analyze_token_candidate(
     req: AnalyzeEntryRequest,
     db: Session = Depends(get_db),
-    user: Optional[dict] = Depends(get_current_user_optional),
+    user: dict = Depends(get_current_user),
 ):
     """
     Evaluates a candidate token through the Entry Intelligence Agent and Trade Quality Gate.
@@ -195,7 +195,7 @@ def analyze_token_candidate(
 def simulate_paper_entry(
     req: SimulatePaperRequest,
     db: Session = Depends(get_db),
-    user: Optional[dict] = Depends(get_current_user_optional),
+    user: dict = Depends(get_current_user),
 ):
     """
     Simulates paper trade execution for an approved candidate token.
@@ -260,7 +260,7 @@ def simulate_paper_entry(
 def analyze_position_exit(
     req: AnalyzeExitRequest,
     db: Session = Depends(get_db),
-    user: Optional[dict] = Depends(get_current_user_optional),
+    user: dict = Depends(get_current_user),
 ):
     """
     Evaluates an active position through the Exit Intelligence Agent.
@@ -328,7 +328,7 @@ def analyze_position_exit(
 def execute_partial_exit_order(
     req: ExecuteExitRequest,
     db: Session = Depends(get_db),
-    user: Optional[dict] = Depends(get_current_user_optional),
+    user: dict = Depends(get_current_user),
 ):
     """
     Executes a balance-reconciled partial (25%, 50%, 75%) or full (100%) exit order.

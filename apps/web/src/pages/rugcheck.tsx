@@ -292,6 +292,194 @@ export default function RugCheckPage() {
               </div>
             </div>
 
+            {/* On-Chain Deep Verification Strip: DexPaid • Jupiter Round-Trip • Block-0 Bundler */}
+            {(() => {
+              const hasDexPaidInfo = data.dex_paid !== undefined && data.dex_paid !== null;
+              const dexPaid = data.dex_paid === true;
+              const dexOrdersCount =
+                data.dex_orders_count !== undefined && data.dex_orders_count !== null
+                  ? Number(data.dex_orders_count)
+                  : null;
+              const hasCtoInfo = data.dex_has_cto !== undefined && data.dex_has_cto !== null;
+              const dexHasCto = data.dex_has_cto === true;
+
+              const jup = data.jupiter_roundtrip && typeof data.jupiter_roundtrip === 'object' ? data.jupiter_roundtrip : null;
+              const jupHoneypot = jup?.honeypot_detected === true;
+              const jupCanSell = jup?.can_sell;
+              const jupLossPct =
+                jup?.roundtrip_loss_pct !== undefined && jup?.roundtrip_loss_pct !== null
+                  ? Number(jup.roundtrip_loss_pct)
+                  : null;
+
+              const b0 = data.block0_bundle && typeof data.block0_bundle === 'object' ? data.block0_bundle : null;
+              const b0TxCount =
+                b0?.block0_tx_count !== undefined && b0?.block0_tx_count !== null ? Number(b0.block0_tx_count) : null;
+              const b0Cluster = b0?.same_slot_cluster_detected;
+              const b0RiskRaw = b0?.bundle_risk ? String(b0.bundle_risk).toUpperCase() : null;
+              const b0RiskColor =
+                b0RiskRaw === 'HIGH' || b0RiskRaw === 'CRITICAL'
+                  ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                  : b0RiskRaw === 'MEDIUM'
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                  : b0RiskRaw
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                  : 'bg-obsidian-950 text-slate-400 border-obsidian-800';
+
+              return (
+                <div className="bg-obsidian-900 border border-obsidian-700/80 rounded-xl p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-obsidian-800 pb-2">
+                    <h3 className="text-xs font-bold text-slate-100 uppercase tracking-wide font-mono">
+                      🛡️ On-Chain Deep Verification (DexPaid • Jupiter Round-Trip • Block-0 Bundler)
+                    </h3>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      Verifikasi Real-Time On-Chain
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 font-mono text-xs">
+                    {/* Card 1: DexPaid & CTO */}
+                    <div className="p-3 rounded-lg bg-obsidian-950 border border-obsidian-800 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-slate-400 uppercase font-sans font-semibold">
+                          DexScreener Paid &amp; CTO
+                        </span>
+                        {hasCtoInfo && dexHasCto && (
+                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/40">
+                            👑 CTO
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className={`text-sm font-extrabold ${
+                          !hasDexPaidInfo
+                            ? 'text-slate-400'
+                            : dexPaid
+                            ? 'text-emerald-400'
+                            : 'text-amber-400'
+                        }`}
+                      >
+                        {!hasDexPaidInfo
+                          ? '— Data Belum Tersedia'
+                          : dexPaid
+                          ? '✅ DexPaid Terverifikasi'
+                          : '⚠️ Belum DexPaid'}
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] text-slate-400 pt-1 border-t border-obsidian-800/80">
+                        <span>Orders Paid:</span>
+                        <span className="text-slate-200 font-bold">
+                          {dexOrdersCount !== null ? dexOrdersCount : '—'}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] text-slate-400">
+                        <span>Community Takeover:</span>
+                        <span className={dexHasCto ? 'text-purple-300 font-bold' : 'text-slate-300'}>
+                          {!hasCtoInfo ? '—' : dexHasCto ? 'Aktif (CTO)' : 'Tidak'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Card 2: Jupiter Round-Trip */}
+                    <div className="p-3 rounded-lg bg-obsidian-950 border border-obsidian-800 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-slate-400 uppercase font-sans font-semibold">
+                          Jupiter Round-Trip
+                        </span>
+                        {jup?.status && (
+                          <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-obsidian-900 text-cyan-300 border border-obsidian-800 uppercase">
+                            {jup.status}
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className={`text-sm font-extrabold ${
+                          !jup
+                            ? 'text-slate-400'
+                            : jupHoneypot || jupCanSell === false
+                            ? 'text-rose-400'
+                            : jupCanSell === true
+                            ? 'text-emerald-400'
+                            : 'text-amber-400'
+                        }`}
+                      >
+                        {!jup
+                          ? '— Data Belum Tersedia'
+                          : jupHoneypot
+                          ? '🚨 HONEYPOT TERDETEKSI'
+                          : jupCanSell === false
+                          ? '❌ TIDAK DAPAT DIJUAL'
+                          : jupCanSell === true
+                          ? '✅ SELLABLE (AMAN JUAL)'
+                          : jup.status || '—'}
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] text-slate-400 pt-1 border-t border-obsidian-800/80">
+                        <span>Round-Trip Loss:</span>
+                        <span
+                          className={`font-bold ${
+                            jupLossPct === null
+                              ? 'text-slate-400'
+                              : jupLossPct > 15
+                              ? 'text-rose-400'
+                              : jupLossPct > 5
+                              ? 'text-amber-300'
+                              : 'text-emerald-400'
+                          }`}
+                        >
+                          {jupLossPct !== null ? `${jupLossPct.toFixed(2)}%` : '—'}
+                        </span>
+                      </div>
+                      {jup?.note && (
+                        <div className="text-[10px] text-slate-400 font-sans leading-snug line-clamp-2">
+                          {jup.note}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Card 3: Block-0 Bundler */}
+                    <div className="p-3 rounded-lg bg-obsidian-950 border border-obsidian-800 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-slate-400 uppercase font-sans font-semibold">
+                          Block-0 Bundler
+                        </span>
+                        <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border uppercase ${b0RiskColor}`}>
+                          Risk: {b0RiskRaw || '—'}
+                        </span>
+                      </div>
+                      <div
+                        className={`text-sm font-extrabold ${
+                          !b0
+                            ? 'text-slate-400'
+                            : b0Cluster === true
+                            ? 'text-rose-400'
+                            : b0Cluster === false
+                            ? 'text-emerald-400'
+                            : 'text-slate-300'
+                        }`}
+                      >
+                        {!b0
+                          ? '— Data Belum Tersedia'
+                          : b0Cluster === true
+                          ? '⚠️ Same-Slot Cluster'
+                          : b0Cluster === false
+                          ? '✅ Tidak Ada Cluster'
+                          : '—'}
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] text-slate-400 pt-1 border-t border-obsidian-800/80">
+                        <span>Block-0 Tx Count:</span>
+                        <span className="text-slate-200 font-bold">
+                          {b0TxCount !== null ? b0TxCount : '—'}
+                        </span>
+                      </div>
+                      {b0?.note && (
+                        <div className="text-[10px] text-slate-400 font-sans leading-snug line-clamp-2">
+                          {b0.note}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Main 12-Col Grid */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
               {/* Left 4 Cols: Token Identity, Liquidity/MCap Ratio & Position Sizing Rule */}

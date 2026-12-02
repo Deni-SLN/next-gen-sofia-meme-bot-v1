@@ -29,3 +29,18 @@ def get_daily_calendar(
         trade_limit_per_day=trade_limit_per_day,
         wallet_address=wallet_address,
     )
+
+
+@router.get("/quant-stats")
+def get_quant_stats(mode: str = "PAPER", db: Session = Depends(get_db)):
+    stats = performance.get_quantitative_stats(db, mode=mode)
+    counterfactual = None
+    try:
+        from app.services import counterfactual_log
+        counterfactual = counterfactual_log.get_counterfactual_summary()
+    except Exception:
+        counterfactual = None
+    return {
+        **stats,
+        "counterfactual": counterfactual,
+    }

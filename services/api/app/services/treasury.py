@@ -15,7 +15,7 @@ WIB_TZ = timezone(timedelta(hours=7))
 INITIAL_GAS_RESERVE_IDR = 5000.0
 DEFAULT_GAS_MIN_IDR = 3000.0
 DEFAULT_GAS_TARGET_IDR = 7500.0
-DEX_LP_FEE_PCT = 0.25  # 0.25% Raydium / PumpSwap LP fee
+DEX_LP_FEE_PCT = 0.30  # 0.30% standard Raydium / Orca / Meteora LP fee
 
 
 def now_wib() -> datetime:
@@ -112,33 +112,66 @@ def compute_execution_costs(
     liquidity_usd: float = 25000.0,
     user_slippage_pct: float = 1.0,
     priority_fee_sol: float = 0.0008,
+    dex: str = "",
+    is_bonding_curve: bool = False,
+    sol_price_usd: float = 145.0,
+    include_ata_rent: bool = False,
 ) -> dict:
     """
     Calculate realistic DEX execution costs:
-    1. Effective price slippage (%) based on order size vs pool liquidity + base spread
-    2. DEX LP Swap Fee (0.25% Raydium/PumpSwap standard)
-    3. Network Gas + Jito Priority Fee in USD
+    1. Effective price slippage (%) from constant-product AMM price impact + base spread
+       (never artificially shrunk below real price impact)
+    2. Venue-aware DEX swap fee:
+       - Pump.fun / Moonshot / bonding curve: 1.25% per side (0.30% creator + 0.95% protocol)
+       - PumpSwap AMM: 0.45% (dynamic tier midpoint)
+       - Standard Raydium / Orca / Meteora pool: 0.30%
+    3. Real Solana base signature fee (0.000005 SOL) + priority fee in USD (no artificial micro-trade cap)
+    4. Optional SPL Associated Token Account (ATA) rent (0.00203928 SOL)
     """
-    liq = max(float(liquidity_usd or 25000.0), 2500.0)
-    price_impact_pct = (notional_usd / liq) * 100.0
-    base_slippage_pct = 0.30 + price_impact_pct
-    max_allowed = max(0.35, min(float(user_slippage_pct or 1.0), 5.0))
-    effective_slippage_pct = round(min(max_allowed, max(0.25, base_slippage_pct)), 4)
+    notional = max(0.0, float(notional_usd or 0.0))
+    liq = max(float(liquidity_usd or 25000.0), 100.0)
+    dex_lower = (dex or "").lower()
 
-    slippage_usd = round(notional_usd * (effective_slippage_pct / 100.0), 6)
-    dex_fee_usd = round(notional_usd * (DEX_LP_FEE_PCT / 100.0), 6)
-    raw_gas_usd = min(0.03, max(0.002, float(priority_fee_sol or 0.0008) * 2.5))
-    # Scale gas fee proportionally on micro-trades so small positions ($0.10 - $2.00) do not start at -10% net PnL
-    gas_fee_usd = round(min(raw_gas_usd, max(0.0004, notional_usd * 0.003)) if notional_usd > 0 else raw_gas_usd, 6)
+    if is_bonding_curve or any(k in dex_lower for k in ("pump.fun", "pumpfun", "moonshot")):
+        dex_fee_pct = 1.25
+    elif "pumpswap" in dex_lower:
+        dex_fee_pct = 0.45
+    else:
+        dex_fee_pct = DEX_LP_FEE_PCT
+
+    # Constant-product AMM price impact; do not artificially shrink real price impact
+    price_impact_pct = (notional / (liq + notional)) * 100.0 if notional > 0 else 0.0
+    effective_slippage_pct = round(max(0.50, price_impact_pct + 0.35), 4)
+
+    slippage_usd = round(notional * (effective_slippage_pct / 100.0), 6)
+    dex_fee_usd = round(notional * (dex_fee_pct / 100.0), 6)
+
+    sol_px = float(sol_price_usd or 145.0)
+    prio_sol = float(priority_fee_sol or 0.0008)
+    gas_fee_usd = round((0.000005 + prio_sol) * sol_px, 6)
+    ata_rent_usd = round(0.00203928 * sol_px, 6) if include_ata_rent else 0.0
+
+    total_cost_usd = round(slippage_usd + dex_fee_usd + gas_fee_usd + ata_rent_usd, 6)
+    roundtrip_usd = 2.0 * (slippage_usd + dex_fee_usd + gas_fee_usd) + ata_rent_usd
+    roundtrip_est_pct = (
+        round((roundtrip_usd / notional) * 100.0, 4)
+        if notional > 0
+        else round(2.0 * (effective_slippage_pct + dex_fee_pct), 4)
+    )
 
     return {
         "effective_slippage_pct": effective_slippage_pct,
         "slippage_usd": slippage_usd,
-        "dex_fee_pct": DEX_LP_FEE_PCT,
+        "dex_fee_pct": dex_fee_pct,
         "dex_fee_usd": dex_fee_usd,
         "gas_fee_usd": gas_fee_usd,
-        "total_cost_usd": round(slippage_usd + dex_fee_usd + gas_fee_usd, 6),
+        "ata_rent_usd": ata_rent_usd,
+        "total_cost_usd": total_cost_usd,
+        "roundtrip_est_pct": roundtrip_est_pct,
     }
+
+
+estimate_execution_costs = compute_execution_costs
 
 
 def ensure_gas_reserve(

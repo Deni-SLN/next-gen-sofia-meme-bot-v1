@@ -545,7 +545,7 @@ class PaperSimulationEngine:
     def validate_strategy_for_live(
         self,
         strategy_id: Optional[str] = None,
-        min_closed_trades: int = 5,
+        min_closed_trades: int = 200,
         min_win_rate_pct: float = 52.0,
         min_profit_factor: float = 1.25,
         max_allowed_drawdown_pct: float = 15.0,

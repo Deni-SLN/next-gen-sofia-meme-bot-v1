@@ -25,18 +25,44 @@ SOLANA_RPC_POOL = [
 ]
 
 JUPITER_QUOTE_ENDPOINTS = [
-    "https://lite-api.jup.ag/swap/v1/quote",
     "https://api.jup.ag/swap/v1/quote",
 ]
 
 JUPITER_SWAP_ENDPOINTS = [
-    "https://lite-api.jup.ag/swap/v1/swap",
     "https://api.jup.ag/swap/v1/swap",
 ]
+
+_EMERGENCY_KILL_ACTIVE = False
+
+
+def engage_emergency_kill() -> None:
+    """Engage global emergency kill switch, immediately blocking all live on-chain trading."""
+    global _EMERGENCY_KILL_ACTIVE
+    _EMERGENCY_KILL_ACTIVE = True
+    logger.critical("EMERGENCY KILL SWITCH ENGAGED: all live Solana on-chain trading blocked.")
+
+
+def clear_emergency_kill() -> None:
+    """Clear global emergency kill switch."""
+    global _EMERGENCY_KILL_ACTIVE
+    _EMERGENCY_KILL_ACTIVE = False
+    logger.warning("Emergency kill switch cleared.")
+
+
+def is_emergency_killed() -> bool:
+    """Return True if emergency kill switch is currently active."""
+    return _EMERGENCY_KILL_ACTIVE
+
+
+def is_live_trading_allowed() -> bool:
+    """Fail-closed live trading gate: True ONLY when explicitly enabled AND emergency kill is inactive."""
+    return bool(settings.live_trading_enabled) and not _EMERGENCY_KILL_ACTIVE
 
 
 def get_trading_keypair() -> Keypair | None:
     """Load the user's Solana Trading Keypair from settings or environment variables."""
+    if not is_live_trading_allowed():
+        return None
     priv = (settings.solana_trading_private_key or os.environ.get("SOFIA_SOLANA_TRADING_PRIVATE_KEY") or "").strip()
     if not priv:
         return None
@@ -294,6 +320,8 @@ def execute_onchain_sol_to_token(
     Execute REAL On-Chain Swap from SOL -> Target Token Mint on Solana Mainnet!
     Returns on-chain signature, solscan link, amounts, and confirmation status.
     """
+    if not is_live_trading_allowed():
+        return {"ok": False, "error": "LIVE trading disabled (SOFIA_LIVE_TRADING_ENABLED != true or emergency kill active)"}
     kp = get_trading_keypair()
     if not kp:
         raise ValueError("SOFIA_SOLANA_TRADING_PRIVATE_KEY belum disetel di .env.local")
@@ -343,6 +371,8 @@ def execute_onchain_usdc_to_token(
     Execute REAL On-Chain Swap from USDC -> Target Token Mint on Solana Mainnet!
     Returns on-chain signature, solscan link, amounts, and confirmation status.
     """
+    if not is_live_trading_allowed():
+        return {"ok": False, "error": "LIVE trading disabled (SOFIA_LIVE_TRADING_ENABLED != true or emergency kill active)"}
     kp = get_trading_keypair()
     if not kp:
         raise ValueError("SOFIA_SOLANA_TRADING_PRIVATE_KEY belum disetel di .env.local")
@@ -394,6 +424,8 @@ def execute_onchain_token_to_sol(
     Uses adaptive slippage (3.5% -> 8.0% retry if SlippageToleranceExceeded 6001)
     so Quick Exit & Panic Sell never fail due to micro-volatility on meme coins.
     """
+    if not is_live_trading_allowed():
+        return {"ok": False, "error": "LIVE trading disabled (SOFIA_LIVE_TRADING_ENABLED != true or emergency kill active)"}
     kp = get_trading_keypair()
     if not kp:
         raise ValueError("SOFIA_SOLANA_TRADING_PRIVATE_KEY belum disetel di .env.local")

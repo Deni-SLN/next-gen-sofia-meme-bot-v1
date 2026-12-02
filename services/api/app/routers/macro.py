@@ -4,9 +4,10 @@ Integrates directly with Fincept Terminal FastMCP running in Proxmox CT 106.
 """
 
 from typing import Any, Dict, Optional
-from fastapi import APIRouter, Query, HTTPException
+from fastapi import APIRouter, Depends, Query, HTTPException
 from pydantic import BaseModel, Field
 
+from app.core.security import get_current_user
 from app.services.fincept_client import (
     get_macro_indicators,
     get_market_data,
@@ -51,7 +52,11 @@ async def get_bars(
     return res
 
 
-@router.post("/backtest", summary="Quantitative Factor Backtest Engine (Fincept Terminal)")
+@router.post(
+    "/backtest",
+    summary="Quantitative Factor Backtest Engine (Fincept Terminal)",
+    dependencies=[Depends(get_current_user)],
+)
 async def post_backtest(req: BacktestRequest):
     res = run_factor_backtest(symbol=req.symbol, factor_expr=req.factor_expr, period=req.period)
     if "error" in res and not res.get("ic"):

@@ -5,9 +5,10 @@ and status metadata for external AI agents such as Hermes Agent and OpenClaw.
 """
 
 from typing import Dict, Any, Optional, List
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from app.core.security import get_current_user
 from app.mcp_server import (
     mcp,
     get_portfolio_status,
@@ -19,7 +20,7 @@ from app.mcp_server import (
     get_wallets_and_treasury,
 )
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
 class ToolCallRequest(BaseModel):

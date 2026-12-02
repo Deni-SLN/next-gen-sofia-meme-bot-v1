@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import math
 from sqlalchemy import select, func, or_
 from sqlalchemy.orm import Session
 from app.db.models import Trade, EquitySnapshot
@@ -509,5 +510,157 @@ def get_daily_calendar(
             "worst_day": worst_day,
         },
         "days": days_list,
+    }
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    k = (len(sorted_vals) - 1) * (pct / 100.0)
+    f = math.floor(k)
+    c = math.ceil(k)
+    if f == c:
+        return sorted_vals[int(k)]
+    return sorted_vals[f] + (k - f) * (sorted_vals[c] - sorted_vals[f])
+
+
+def get_quantitative_stats(db: Session, mode: str | None = "PAPER") -> dict:
+    """
+    Compute honest quantitative performance metrics strictly from closed SELL Trade records.
+    Zero dummy data: returns None for winrate/ratios/percentiles when trades_count == 0.
+    """
+    stmt = select(Trade).where(
+        Trade.status == "closed",
+        func.lower(Trade.side) == "sell",
+    )
+    mode_clean: str | None = None
+    if mode is not None and str(mode).strip():
+        mode_clean = str(mode).upper().strip()
+        if mode_clean != "ALL":
+            norm_mode_col = func.upper(func.coalesce(Trade.mode, "PAPER"))
+            stmt = stmt.where(norm_mode_col == mode_clean)
+
+    trades = list(
+        db.execute(stmt.order_by(Trade.closed_at.asc(), Trade.id.asc()))
+        .scalars()
+        .all()
+    )
+
+    pnls = [float(t.pnl or 0.0) for t in trades]
+    n = len(pnls)
+    win_pnls = [p for p in pnls if p > 0]
+    loss_pnls = [p for p in pnls if p < 0]
+    wins = len(win_pnls)
+    losses = n - wins
+
+    gross_profit_usd = round(sum(win_pnls), 4)
+    gross_loss_usd = round(sum(loss_pnls), 4)
+    net_pnl_usd = round(sum(pnls), 4)
+
+    min_sample_required = 200
+    sample_sufficient = n >= min_sample_required
+
+    if n == 0:
+        return {
+            "mode": mode_clean or "ALL",
+            "trades_count": 0,
+            "wins": 0,
+            "losses": 0,
+            "win_rate_pct": None,
+            "win_rate_ci_low_pct": None,
+            "win_rate_ci_high_pct": None,
+            "gross_profit_usd": 0.0,
+            "gross_loss_usd": 0.0,
+            "net_pnl_usd": 0.0,
+            "profit_factor": None,
+            "expectancy_usd": None,
+            "median_pnl_usd": None,
+            "p25_pnl_usd": None,
+            "p75_pnl_usd": None,
+            "avg_win_usd": None,
+            "avg_loss_usd": None,
+            "payoff_ratio": None,
+            "max_drawdown_usd": 0.0,
+            "min_sample_required": min_sample_required,
+            "sample_sufficient": False,
+            "statistical_verdict": "BELUM ADA DATA TRADE TERTUTUP",
+        }
+
+    p = wins / n
+    win_rate_pct = round(p * 100.0, 2)
+
+    # Wilson 95% Confidence Interval (z = 1.96)
+    z = 1.96
+    z2 = z * z
+    denom = 1.0 + (z2 / n)
+    center = (p + (z2 / (2.0 * n))) / denom
+    margin = (z * math.sqrt((p * (1.0 - p) / n) + (z2 / (4.0 * n * n)))) / denom
+    win_rate_ci_low_pct = round(max(0.0, center - margin) * 100.0, 2)
+    win_rate_ci_high_pct = round(min(1.0, center + margin) * 100.0, 2)
+
+    profit_factor = (
+        round(gross_profit_usd / abs(gross_loss_usd), 3)
+        if gross_loss_usd < 0
+        else None
+    )
+    expectancy_usd = round(net_pnl_usd / n, 4)
+
+    sorted_pnls = sorted(pnls)
+    median_pnl_usd = round(_percentile(sorted_pnls, 50.0), 4)
+    p25_pnl_usd = round(_percentile(sorted_pnls, 25.0), 4)
+    p75_pnl_usd = round(_percentile(sorted_pnls, 75.0), 4)
+
+    avg_win_usd = round(sum(win_pnls) / len(win_pnls), 4) if win_pnls else None
+    avg_loss_usd = round(sum(loss_pnls) / len(loss_pnls), 4) if loss_pnls else None
+    payoff_ratio = (
+        round(avg_win_usd / abs(avg_loss_usd), 3)
+        if (avg_win_usd is not None and avg_loss_usd is not None and avg_loss_usd < 0)
+        else None
+    )
+
+    cum = 0.0
+    peak = 0.0
+    max_dd = 0.0
+    for pnl_val in pnls:
+        cum += pnl_val
+        if cum > peak:
+            peak = cum
+        dd = peak - cum
+        if dd > max_dd:
+            max_dd = dd
+    max_drawdown_usd = round(max_dd, 4)
+
+    if n < min_sample_required:
+        statistical_verdict = f"BELUM CUKUP SAMPEL ({n}/200 trade — jangan ambil kesimpulan live)"
+    elif (profit_factor or 0) >= 1.15 and (expectancy_usd or 0) > 0:
+        statistical_verdict = "EDGE POSITIF TERVERIFIKASI (n >= 200)"
+    else:
+        statistical_verdict = "BELUM ADA EDGE POSITIF SETELAH BIAYA"
+
+    return {
+        "mode": mode_clean or "ALL",
+        "trades_count": n,
+        "wins": wins,
+        "losses": losses,
+        "win_rate_pct": win_rate_pct,
+        "win_rate_ci_low_pct": win_rate_ci_low_pct,
+        "win_rate_ci_high_pct": win_rate_ci_high_pct,
+        "gross_profit_usd": gross_profit_usd,
+        "gross_loss_usd": gross_loss_usd,
+        "net_pnl_usd": net_pnl_usd,
+        "profit_factor": profit_factor,
+        "expectancy_usd": expectancy_usd,
+        "median_pnl_usd": median_pnl_usd,
+        "p25_pnl_usd": p25_pnl_usd,
+        "p75_pnl_usd": p75_pnl_usd,
+        "avg_win_usd": avg_win_usd,
+        "avg_loss_usd": avg_loss_usd,
+        "payoff_ratio": payoff_ratio,
+        "max_drawdown_usd": max_drawdown_usd,
+        "min_sample_required": min_sample_required,
+        "sample_sufficient": sample_sufficient,
+        "statistical_verdict": statistical_verdict,
     }
 

@@ -1,11 +1,11 @@
 from datetime import datetime
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app.core.security import get_current_user
 from app.db.session import get_db
-from app.services import bot
+from app.services import bot, solana_trader
 
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
@@ -102,6 +102,11 @@ def get_activity(
 
 @router.post("/start")
 def start(body: StartBotRequest, db: Session = Depends(get_db)):
+    if (body.mode or "").strip().upper() == "LIVE" and not solana_trader.is_live_trading_allowed():
+        raise HTTPException(
+            status_code=403,
+            detail="LIVE trading dikunci. Set SOFIA_LIVE_TRADING_ENABLED=true untuk mengaktifkan.",
+        )
     try:
         state = bot.start_bot(
             db,
@@ -154,22 +159,33 @@ class EmergencyKillRequest(BaseModel):
 def emergency_kill(body: EmergencyKillRequest = EmergencyKillRequest(), db: Session = Depends(get_db)):
     """
     EMERGENCY PANIC KILL SWITCH:
-    1. Immediately halts bot execution loop.
-    2. Engages supervisor kill switch, blocking any on-chain trades.
-    3. Revokes live trading authorization.
+    1. Immediately engages global solana_trader emergency kill switch, blocking any on-chain trades.
+    2. Immediately halts bot execution loop.
+    3. Engages V2 supervisor kill switch & revokes live trading authorization.
     4. If liquidate_all is True, triggers immediate panic sell of all open positions.
     """
-    from app.v2.services.live_executor import live_supervisor
     from app.services import portfolio
 
-    # 1. Stop bot
+    # 1. Engage global on-chain kill switch immediately
+    solana_trader.engage_emergency_kill()
+
+    # 2. Stop bot
     state = bot.stop_bot(db)
 
-    # 2. Engage supervisor kill switch & revoke authorization
-    live_supervisor.engage_emergency_kill_switch(reason=body.reason)
-    live_supervisor.revoke_live_authorization()
+    # 3. Engage V2 supervisor kill switch & revoke live authorization
+    try:
+        from app.v2.core.supervisor import trade_supervisor
+        trade_supervisor.engage_kill_switch(reason=body.reason)
+    except Exception:
+        pass
 
-    # 3. Optional panic sell all
+    try:
+        from app.v2.services.live_executor import V2LiveExecutor
+        V2LiveExecutor.revoke_live_deployment(reason=body.reason)
+    except Exception:
+        pass
+
+    # 4. Optional panic sell all
     liquidation_res = None
     if body.liquidate_all:
         try:

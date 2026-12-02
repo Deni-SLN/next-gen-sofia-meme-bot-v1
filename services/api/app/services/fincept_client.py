@@ -41,7 +41,7 @@ def _get_active_session() -> Optional[str]:
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "sofia-market-engine", "version": "4.1.3"}
+                "clientInfo": {"name": "sofia-market-engine", "version": "4.2.0"}
             }
         }
         req = urllib.request.Request(

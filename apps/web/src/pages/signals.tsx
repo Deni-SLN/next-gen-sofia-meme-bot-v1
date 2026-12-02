@@ -5,7 +5,52 @@ import { api, useApiQuery, formatIdr, formatUsd, StockInsightItem, CryptoInsight
 import { QueryState } from '@/components/QueryState';
 import { LucideIcon } from '@/components/LucideIcon';
 
-type TabType = 'stocks' | 'crypto' | 'telegram' | 'algorithmic';
+type TabType = 'stocks' | 'crypto' | 'meme-alpha' | 'telegram' | 'algorithmic';
+
+function formatCompactUsd(val: number | undefined | null): string {
+  if (val === undefined || val === null || Number.isNaN(Number(val))) return '—';
+  const num = Number(val);
+  if (num === 0) return '$0';
+  const abs = Math.abs(num);
+  const sign = num < 0 ? '-' : '';
+  if (abs >= 1_000_000_000) return `${sign}$${(abs / 1_000_000_000).toFixed(2)}B`;
+  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${sign}$${(abs / 1_000).toFixed(1)}K`;
+  return `${sign}$${abs.toFixed(2)}`;
+}
+
+function formatSignedPct(val: number | undefined | null): string {
+  if (val === undefined || val === null || Number.isNaN(Number(val))) return '—';
+  const num = Number(val);
+  return `${num >= 0 ? '+' : ''}${num.toFixed(1)}%`;
+}
+
+function getEventTagMeta(rawTag?: string | null): { label: string; className: string } | null {
+  if (!rawTag) return null;
+  const upper = String(rawTag).toUpperCase();
+  if (upper.includes('GRADUATION')) {
+    return {
+      label: rawTag.includes('🎓') ? rawTag : `🎓 ${rawTag}`,
+      className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
+    };
+  }
+  if (upper.includes('DEXPAID')) {
+    return {
+      label: rawTag.includes('✅') ? rawTag : `✅ ${rawTag}`,
+      className: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/35',
+    };
+  }
+  if (upper.includes('POST-MIGRATION') || upper.includes('MIGRAT')) {
+    return {
+      label: rawTag.includes('🚀') ? rawTag : `🚀 ${rawTag}`,
+      className: 'bg-purple-500/15 text-purple-300 border-purple-500/35',
+    };
+  }
+  return {
+    label: rawTag.includes('🔥') ? rawTag : `🔥 ${rawTag}`,
+    className: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+  };
+}
 
 export default function SignalsPage() {
   const [activeTab, setActiveTab] = useState<TabType>('stocks');
@@ -15,6 +60,7 @@ export default function SignalsPage() {
   const [isRefreshingInsights, setIsRefreshingInsights] = useState<boolean>(false);
 
   const insightsQuery = useApiQuery(() => api.getSignalInsights(), []);
+  const memeAlphaQuery = useApiQuery(() => api.getMemeAlphaSignals(12), []);
   const internalSignalsQuery = useApiQuery(() => api.getSignals(), []);
   const telegramSignalsQuery = useApiQuery(() => api.getTelegramSignals(), []);
   const telegramBotsQuery = useApiQuery(() => api.getTelegramBots(), []);
@@ -45,6 +91,9 @@ export default function SignalsPage() {
 
   const stockInsights: StockInsightItem[] = insightsQuery.data?.stocks || [];
   const cryptoInsights: CryptoInsightItem[] = insightsQuery.data?.crypto || [];
+  const memeAlphaSignals: any[] = Array.isArray(memeAlphaQuery.data)
+    ? memeAlphaQuery.data
+    : memeAlphaQuery.data?.signals || memeAlphaQuery.data?.items || memeAlphaQuery.data?.tokens || [];
   const tgSignals = telegramSignalsQuery.data?.signals || [];
   const tgBots = telegramBotsQuery.data?.bots || [];
   const quickLinks = botQueryLinks.data?.query_links || [];
@@ -52,7 +101,7 @@ export default function SignalsPage() {
   return (
     <>
       <Head>
-        <title>Alpha Signals &amp; Market Insights | Sofia Market 4.1.3</title>
+        <title>Alpha Signals &amp; Market Insights | Sofia Market 4.2.0</title>
       </Head>
 
       <div className="space-y-5 pb-10">
@@ -66,7 +115,7 @@ export default function SignalsPage() {
                 Alpha Signals &amp; Market Insights
               </h1>
               <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
-                SOFIA 4.1.3
+                SOFIA 4.2.0
               </span>
             </div>
             <p className="text-xs sm:text-sm text-slate-400 max-w-2xl leading-relaxed">
@@ -99,6 +148,17 @@ export default function SignalsPage() {
             >
               <LucideIcon name="coins" className="w-3.5 h-3.5" />
               <span>Insight Crypto (5)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('meme-alpha')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition ${
+                activeTab === 'meme-alpha'
+                  ? 'bg-amber-400 text-obsidian-950 shadow-sm font-extrabold'
+                  : 'text-amber-300 hover:text-white'
+              }`}
+            >
+              <span>🔥 Meme Alpha Signals{memeAlphaSignals.length > 0 ? ` (${memeAlphaSignals.length})` : ''}</span>
             </button>
             <button
               type="button"
@@ -430,6 +490,331 @@ export default function SignalsPage() {
                   );
                 })}
               </div>
+            </QueryState>
+          </div>
+        )}
+
+        {/* TAB 2.5: MEME ALPHA SIGNALS (SOLANA LIVE) */}
+        {activeTab === 'meme-alpha' && (
+          <div className="space-y-4">
+            <div className="p-4 rounded-xl bg-obsidian-900 border border-obsidian-750 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-md">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                    SOLANA LIVE ALPHA
+                  </span>
+                  <h2 className="text-sm sm:text-base font-bold text-white flex items-center gap-1.5">
+                    <span>🔥 Meme Alpha Signals (Solana Live)</span>
+                  </h2>
+                </div>
+                <p className="text-xs text-slate-400">
+                  Sinyal on-chain meme coin Solana secara real-time: status DexPaid/CTO, profit grading, dinamika orderflow, deteksi wash trading, dan tautan audit instan RugCheck.
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => memeAlphaQuery.refetch()}
+                  disabled={memeAlphaQuery.isFetching || memeAlphaQuery.isLoading}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-obsidian-950 hover:bg-obsidian-850 border border-obsidian-700 text-amber-300 hover:text-white text-xs font-bold transition disabled:opacity-50"
+                >
+                  <LucideIcon
+                    name="refresh-cw"
+                    className={`w-3.5 h-3.5 ${memeAlphaQuery.isFetching || memeAlphaQuery.isLoading ? 'animate-spin' : ''}`}
+                  />
+                  <span>Refresh Live Alpha</span>
+                </button>
+              </div>
+            </div>
+
+            <QueryState isLoading={memeAlphaQuery.isLoading} isError={memeAlphaQuery.isError} error={memeAlphaQuery.error}>
+              {memeAlphaSignals.length === 0 ? (
+                <div className="p-8 rounded-2xl bg-obsidian-900 border border-obsidian-750 text-center space-y-2.5">
+                  <div className="text-sm font-bold text-slate-200">
+                    Belum ada sinyal Meme Alpha Solana yang memenuhi filter saat ini.
+                  </div>
+                  <p className="text-xs text-slate-400 max-w-md mx-auto">
+                    Data diambil langsung dari pasar on-chain Solana tanpa angka dummy. Klik Refresh untuk memindai ulang kandidat terbaru.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => memeAlphaQuery.refetch()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500 text-amber-300 hover:text-obsidian-950 border border-amber-500/30 text-xs font-bold transition"
+                  >
+                    <LucideIcon name="refresh-cw" className="w-3.5 h-3.5" />
+                    <span>Pindai Ulang Sekarang</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {memeAlphaSignals.map((sig: any, idx: number) => {
+                    const contract: string = sig.contract || sig.mint || sig.address || '';
+                    const symbol: string = sig.symbol || sig.base_symbol || 'UNKNOWN';
+                    const eventTagMeta = getEventTagMeta(sig.event_tag);
+                    const priceVal = sig.price ?? sig.price_usd;
+                    const mcapVal = sig.market_cap ?? sig.mcap;
+                    const liqVal = sig.liquidity ?? sig.liquidity_usd;
+                    const change5m = sig.price_change_5m;
+                    const change1h = sig.price_change_1h;
+                    const profitScore = sig.profit_score;
+                    const profitGrade = sig.profit_grade;
+                    const profitLabel = sig.profit_label;
+
+                    const orderflow = sig.orderflow_metrics || {};
+                    const buyRatioPct = orderflow.buy_ratio_pct ?? sig.buy_ratio_pct;
+                    const avgTxUsd = orderflow.avg_tx_usd ?? sig.avg_tx_usd;
+                    const volToLiq = orderflow.vol_to_liq ?? orderflow.vol_liq_ratio ?? sig.vol_to_liq;
+                    const washSuspected = Boolean(orderflow.wash_trading_suspected ?? sig.wash_trading_suspected);
+
+                    const catalysts: string[] = Array.isArray(sig.catalysts) ? sig.catalysts : [];
+                    const dexUrl = sig.dex_url || (contract ? `https://dexscreener.com/solana/${contract}` : '');
+                    const gmgnUrl = sig.gmgn_url || (contract ? `https://gmgn.ai/sol/token/${contract}` : '');
+                    const copyId = `meme-ca-${contract || symbol}-${idx}`;
+                    const isCaCopied = copiedKey === copyId;
+
+                    return (
+                      <div
+                        key={contract || `${symbol}-${idx}`}
+                        className="rounded-2xl bg-obsidian-900 border border-obsidian-750 hover:border-amber-500/40 p-4 sm:p-5 flex flex-col justify-between transition-all duration-200 shadow-lg space-y-3.5"
+                      >
+                        {/* Top Badges: Event Tag, DexPaid, CTO */}
+                        <div className="space-y-2.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {eventTagMeta && (
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-mono font-extrabold border ${eventTagMeta.className}`}
+                              >
+                                {eventTagMeta.label}
+                              </span>
+                            )}
+                            {sig.dex_paid === true ? (
+                              <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                ✅ DexPaid
+                              </span>
+                            ) : sig.dex_paid === false ? (
+                              <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                ⚠️ Belum DexPaid
+                              </span>
+                            ) : null}
+                            {sig.dex_has_cto && (
+                              <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-purple-500/15 text-purple-300 border border-purple-500/30">
+                                👑 CTO
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Token Identity & Profit Grade */}
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-lg font-black text-white tracking-tight truncate">
+                                  {symbol}
+                                </span>
+                                {sig.launchpad && (
+                                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-obsidian-950 text-slate-400 border border-obsidian-800 shrink-0">
+                                    {sig.launchpad}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-xs text-slate-400 font-medium truncate">
+                                {sig.name || '—'}
+                              </div>
+                              <div className="text-[11px] font-mono text-white font-bold mt-1">
+                                {priceVal !== undefined && priceVal !== null ? formatUsd(priceVal) : '—'}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-col items-end shrink-0 text-right font-mono">
+                              <div className="flex items-center gap-1.5">
+                                <span className="px-2 py-0.5 rounded-lg text-xs font-black bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                                  {profitGrade || '—'}
+                                </span>
+                                <span className="text-sm font-black text-white">
+                                  {profitScore !== undefined && profitScore !== null ? `${profitScore}/100` : '—'}
+                                </span>
+                              </div>
+                              <span className="text-[10px] text-cyan-300 font-semibold mt-0.5 max-w-[140px] truncate">
+                                {profitLabel || '—'}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Market Metrics Grid: MCap, Liquidity, Age, 5m & 1h Change */}
+                        <div className="grid grid-cols-3 gap-2 p-2.5 rounded-xl bg-obsidian-950 border border-obsidian-800 text-center font-mono">
+                          <div>
+                            <div className="text-[9px] uppercase tracking-wider text-slate-500 font-sans">MCap</div>
+                            <div className="text-xs font-bold text-white">{formatCompactUsd(mcapVal)}</div>
+                          </div>
+                          <div>
+                            <div className="text-[9px] uppercase tracking-wider text-slate-500 font-sans">Liquidity</div>
+                            <div className="text-xs font-bold text-cyan-300">{formatCompactUsd(liqVal)}</div>
+                          </div>
+                          <div>
+                            <div className="text-[9px] uppercase tracking-wider text-slate-500 font-sans">Age</div>
+                            <div className="text-xs font-bold text-slate-200">{sig.age || '—'}</div>
+                          </div>
+                          <div className="col-span-3 pt-1.5 mt-0.5 border-t border-obsidian-800/80 flex items-center justify-around text-[11px]">
+                            <div className="flex items-center gap-1">
+                              <span className="text-slate-500">5m:</span>
+                              <span
+                                className={`font-bold ${
+                                  change5m === undefined || change5m === null
+                                    ? 'text-slate-400'
+                                    : Number(change5m) >= 0
+                                    ? 'text-emerald-400'
+                                    : 'text-rose-400'
+                                }`}
+                              >
+                                {formatSignedPct(change5m)}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              <span className="text-slate-500">1h:</span>
+                              <span
+                                className={`font-bold ${
+                                  change1h === undefined || change1h === null
+                                    ? 'text-slate-400'
+                                    : Number(change1h) >= 0
+                                    ? 'text-emerald-400'
+                                    : 'text-rose-400'
+                                }`}
+                              >
+                                {formatSignedPct(change1h)}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Orderflow Strip */}
+                        <div className="p-2.5 rounded-xl bg-obsidian-950/80 border border-obsidian-800 space-y-2 font-mono">
+                          <div className="flex items-center justify-between gap-1 text-[10px]">
+                            <span className="text-slate-400 uppercase font-sans font-semibold">Orderflow</span>
+                            {washSuspected && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/35 font-bold text-[9px]">
+                                ⚠️ Wash Trading Suspected
+                              </span>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-3 gap-1.5 text-center text-[11px]">
+                            <div className="p-1.5 rounded-lg bg-obsidian-900 border border-obsidian-800/80">
+                              <div className="text-[9px] text-slate-500 font-sans">Buy Ratio</div>
+                              <div
+                                className={`font-bold ${
+                                  buyRatioPct === undefined || buyRatioPct === null
+                                    ? 'text-slate-400'
+                                    : Number(buyRatioPct) >= 55
+                                    ? 'text-emerald-400'
+                                    : Number(buyRatioPct) < 45
+                                    ? 'text-rose-400'
+                                    : 'text-amber-300'
+                                }`}
+                              >
+                                {buyRatioPct !== undefined && buyRatioPct !== null
+                                  ? `${Number(buyRatioPct).toFixed(1)}%`
+                                  : '—'}
+                              </div>
+                            </div>
+                            <div className="p-1.5 rounded-lg bg-obsidian-900 border border-obsidian-800/80">
+                              <div className="text-[9px] text-slate-500 font-sans">Avg Tx $</div>
+                              <div className="font-bold text-slate-200">
+                                {avgTxUsd !== undefined && avgTxUsd !== null ? formatCompactUsd(avgTxUsd) : '—'}
+                              </div>
+                            </div>
+                            <div className="p-1.5 rounded-lg bg-obsidian-900 border border-obsidian-800/80">
+                              <div className="text-[9px] text-slate-500 font-sans">Vol/Liq</div>
+                              <div
+                                className={`font-bold ${
+                                  washSuspected ? 'text-rose-400' : 'text-cyan-300'
+                                }`}
+                              >
+                                {volToLiq !== undefined && volToLiq !== null
+                                  ? `${Number(volToLiq).toFixed(2)}x`
+                                  : '—'}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Catalysts List */}
+                        {catalysts.length > 0 && (
+                          <div className="space-y-1">
+                            <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
+                              Katalis Sinyal:
+                            </div>
+                            <ul className="space-y-1 text-[11px] text-slate-300">
+                              {catalysts.slice(0, 4).map((cat, cIdx) => (
+                                <li
+                                  key={cIdx}
+                                  className="px-2 py-1 rounded-lg bg-obsidian-950 border border-obsidian-850 leading-snug"
+                                >
+                                  • {cat}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {/* Quick Actions */}
+                        <div className="pt-2.5 border-t border-obsidian-800 space-y-2">
+                          <Link
+                            href={`/rugcheck?q=${encodeURIComponent(contract || symbol)}`}
+                            className="w-full py-2 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500 text-emerald-300 hover:text-obsidian-950 border border-emerald-500/30 text-xs font-bold transition flex items-center justify-center gap-1.5 shadow-sm"
+                          >
+                            <span>🛡️ Audit RugCheck</span>
+                          </Link>
+
+                          <div className="grid grid-cols-3 gap-1.5 text-[11px] font-mono">
+                            {dexUrl ? (
+                              <a
+                                href={dexUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="py-1.5 px-2 rounded-lg bg-obsidian-950 hover:bg-obsidian-850 text-cyan-300 border border-obsidian-800 text-center font-bold transition truncate"
+                              >
+                                DexScreener ↗
+                              </a>
+                            ) : (
+                              <span className="py-1.5 px-2 rounded-lg bg-obsidian-950 text-slate-600 border border-obsidian-800 text-center">
+                                Dex —
+                              </span>
+                            )}
+                            {gmgnUrl ? (
+                              <a
+                                href={gmgnUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="py-1.5 px-2 rounded-lg bg-obsidian-950 hover:bg-obsidian-850 text-purple-300 border border-obsidian-800 text-center font-bold transition truncate"
+                              >
+                                GMGN.ai ↗
+                              </a>
+                            ) : (
+                              <span className="py-1.5 px-2 rounded-lg bg-obsidian-950 text-slate-600 border border-obsidian-800 text-center">
+                                GMGN —
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              disabled={!contract}
+                              onClick={() => contract && handleCopyCommand(contract, copyId)}
+                              className={`py-1.5 px-2 rounded-lg border font-bold transition flex items-center justify-center gap-1 disabled:opacity-40 ${
+                                isCaCopied
+                                  ? 'bg-emerald-500 text-obsidian-950 border-emerald-500 font-extrabold'
+                                  : 'bg-obsidian-950 hover:bg-obsidian-850 text-amber-300 border-obsidian-800'
+                              }`}
+                              title={contract || 'Contract Address tidak tersedia'}
+                            >
+                              <LucideIcon name={isCaCopied ? 'check' : 'copy'} className="w-3 h-3" />
+                              <span>{isCaCopied ? 'Copied' : 'Copy CA'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </QueryState>
           </div>
         )}

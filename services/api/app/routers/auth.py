@@ -1,3 +1,4 @@
+import hmac
 import os
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse
@@ -26,16 +27,16 @@ def login(body: LoginRequest):
 
     if primary_u and primary_p:
         canonical_actor = primary_u
-        if input_user.lower() == primary_u.lower() and input_pass == primary_p:
+        if input_user.lower() == primary_u.lower() and hmac.compare_digest(input_pass, primary_p):
             is_valid = True
             actor_name = canonical_actor
-        elif input_pass == primary_p and input_user.lower() in ("", "admin", primary_u.lower()):
+        elif hmac.compare_digest(input_pass, primary_p) and input_user.lower() in ("", "admin", primary_u.lower()):
             is_valid = True
             actor_name = canonical_actor
 
     if not is_valid:
         fallback_p = (settings.admin_password or os.environ.get("SOFIA_ADMIN_PASSWORD") or "").strip()
-        if fallback_p and input_pass == fallback_p and input_user.lower() in ("admin", ""):
+        if fallback_p and hmac.compare_digest(input_pass, fallback_p) and input_user.lower() in ("admin", ""):
             is_valid = True
             actor_name = "admin"
 

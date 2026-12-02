@@ -465,3 +465,227 @@ def update_signal_status(db: Session, signal_id: int, status: str) -> Signal:
     db.commit()
     db.refresh(sig)
     return sig
+
+
+MEME_ALPHA_CACHE_TTL = 45.0
+_MEME_ALPHA_CACHE: dict[str, Any] = {
+    "timestamp": 0.0,
+    "signals": [],
+    "updated_at": "",
+    "fetched_max": 0,
+}
+
+
+def get_meme_alpha_signals(limit: int = 12) -> dict[str, Any]:
+    """
+    Build real-time Meme Coin Alpha Signals from live pulse radar, DexScreener Paid verification,
+    and profit-potential / orderflow scoring. Strictly ZERO DUMMY DATA.
+    """
+    global _MEME_ALPHA_CACHE
+    safe_limit = max(1, min(50, int(limit or 12)))
+    now = time.time()
+
+    cached_signals = _MEME_ALPHA_CACHE.get("signals") or []
+    cached_max = int(_MEME_ALPHA_CACHE.get("fetched_max") or 0)
+    if (
+        cached_signals
+        and (now - float(_MEME_ALPHA_CACHE.get("timestamp") or 0.0)) < MEME_ALPHA_CACHE_TTL
+        and (cached_max >= safe_limit or len(cached_signals) < cached_max)
+    ):
+        sliced = cached_signals[:safe_limit]
+        return {
+            "signals": sliced,
+            "total": len(sliced),
+            "updated_at": _MEME_ALPHA_CACHE.get("updated_at") or datetime.now(timezone.utc).isoformat(),
+        }
+
+    # Lazy imports to avoid circular dependencies
+    from app.services import auto_entry, market, token_verifier
+
+    pulse_cache = getattr(market, "_PULSE_CACHE", {}) or {}
+    cached_pulse_data = pulse_cache.get("data")
+    cached_pulse_ts = float(pulse_cache.get("updated_at") or 0.0)
+
+    if cached_pulse_data and (now - cached_pulse_ts) < 60.0:
+        staged_sources = [
+            ("final_stretch", cached_pulse_data.get("final_stretch") or []),
+            ("new_creations", cached_pulse_data.get("new_creations") or []),
+            ("migrated", cached_pulse_data.get("migrated") or []),
+        ]
+    else:
+        fx = market.get_fx_rate()
+        usd_idr = fx["usd_idr"]
+
+        def _fetch_new() -> list[dict[str, Any]]:
+            return market.fetch_dexscreener_latest_new_creations(usd_idr, limit=20) or []
+
+        def _fetch_pumpfun() -> list[dict[str, Any]]:
+            items = market.fetch_dexscreener_search("pumpfun", limit=15, allow_bonding_curve=True) or []
+            return [t for t in items if str(t.get("chain") or "").lower() == "solana"]
+
+        def _fetch_raydium() -> list[dict[str, Any]]:
+            items = market.fetch_dexscreener_search("raydium", limit=15, allow_bonding_curve=False) or []
+            return [t for t in items if str(t.get("chain") or "").lower() == "solana"]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as fetch_pool:
+            fut_new = fetch_pool.submit(_fetch_new)
+            fut_pump = fetch_pool.submit(_fetch_pumpfun)
+            fut_ray = fetch_pool.submit(_fetch_raydium)
+
+            def _safe_res(fut: concurrent.futures.Future) -> list[dict[str, Any]]:
+                try:
+                    return fut.result(timeout=6.0)
+                except Exception:
+                    return []
+
+            new_items = _safe_res(fut_new)
+            pump_items = _safe_res(fut_pump)
+            ray_items = _safe_res(fut_ray)
+
+        staged_sources = [
+            ("final_stretch", pump_items),
+            ("new_creations", new_items),
+            ("migrated", ray_items),
+        ]
+
+    candidate_cap = min(15, max(safe_limit, 12))
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    seen_keys: set[str] = set()
+
+    for stage, items in staged_sources:
+        for tok in items:
+            if not isinstance(tok, dict):
+                continue
+            contract = str(tok.get("contract") or "").strip()
+            symbol = str(tok.get("symbol") or tok.get("base_symbol") or "").strip()
+            dedup_key = contract if contract else symbol.upper()
+            if not dedup_key or dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            try:
+                if market.is_dumped_or_dead_coin(tok):
+                    continue
+            except Exception:
+                pass
+
+            candidates.append((stage, tok))
+            if len(candidates) >= candidate_cap:
+                break
+        if len(candidates) >= candidate_cap:
+            break
+
+    updated_at = datetime.now(timezone.utc).isoformat()
+    if not candidates:
+        return {
+            "signals": [],
+            "total": 0,
+            "updated_at": updated_at,
+        }
+
+    has_dexpaid_checker = hasattr(token_verifier, "check_dexscreener_paid")
+
+    def _check_dex_paid(contract_addr: str) -> dict[str, Any]:
+        if not has_dexpaid_checker or len(contract_addr) < 32:
+            return {"dex_paid": False, "has_cto": False}
+        try:
+            res = token_verifier.check_dexscreener_paid(contract_addr)
+            if isinstance(res, dict):
+                return {
+                    "dex_paid": bool(res.get("dex_paid", False)),
+                    "has_cto": bool(res.get("has_cto", False)),
+                }
+        except Exception:
+            pass
+        return {"dex_paid": False, "has_cto": False}
+
+    dex_results: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as executor:
+        futures = [
+            executor.submit(_check_dex_paid, str(tok.get("contract") or "").strip())
+            for _, tok in candidates
+        ]
+        for fut in futures:
+            try:
+                dex_results.append(fut.result(timeout=3.0))
+            except Exception:
+                dex_results.append({"dex_paid": False, "has_cto": False})
+
+    enriched_all: list[dict[str, Any]] = []
+    for (stage, tok), dex_info in zip(candidates, dex_results):
+        contract = str(tok.get("contract") or "").strip()
+        symbol = str(tok.get("symbol") or tok.get("base_symbol") or "").strip()
+        name = str(tok.get("name") or symbol).strip()
+        dex_paid = bool(dex_info.get("dex_paid", False))
+        dex_has_cto = bool(dex_info.get("has_cto", False))
+
+        try:
+            pp = auto_entry.compute_profit_potential({**tok, "dex_paid": dex_paid}) or {}
+        except Exception:
+            pp = {}
+
+        bonding_curve_pct = float(tok.get("bonding_curve_pct") or 0.0)
+        price_change_5m = float(tok.get("price_change_5m") or 0.0)
+        price_change_1h = float(tok.get("price_change_1h") or 0.0)
+        buys_5m = int(tok.get("buys_5m") or 0)
+        sells_5m = int(tok.get("sells_5m") or 0)
+        liquidity = float(tok.get("liquidity") or 0.0)
+        age_hours = float(tok.get("age_hours") if tok.get("age_hours") is not None else 999.0)
+
+        if 75.0 <= bonding_curve_pct < 100.0 and price_change_5m >= 0:
+            event_tag = "🎓 GRADUATION ALERT"
+        elif dex_paid and buys_5m > sells_5m:
+            event_tag = "✅ DEXPAID + MOMENTUM"
+        elif stage == "migrated" and liquidity >= 15000:
+            event_tag = "🚀 POST-MIGRATION"
+        elif age_hours <= 3.0:
+            event_tag = "🔥 FRESH TRENCH"
+        else:
+            event_tag = "📡 LIVE RADAR"
+
+        chain = str(tok.get("chain") or "solana")
+        enriched_all.append({
+            "symbol": symbol,
+            "name": name,
+            "contract": contract,
+            "chain": chain,
+            "launchpad": str(tok.get("launchpad") or tok.get("dex") or "Solana DEX"),
+            "age": str(tok.get("age") or ""),
+            "price": float(tok.get("price") or 0.0),
+            "market_cap": float(tok.get("market_cap") or 0.0),
+            "liquidity": liquidity,
+            "volume_5m": float(tok.get("volume_5m") or 0.0),
+            "volume_24h": float(tok.get("volume_24h") or 0.0),
+            "buys_5m": buys_5m,
+            "sells_5m": sells_5m,
+            "price_change_5m": price_change_5m,
+            "price_change_1h": price_change_1h,
+            "bonding_curve_pct": bonding_curve_pct,
+            "event_tag": event_tag,
+            "dex_paid": dex_paid,
+            "dex_has_cto": dex_has_cto,
+            "profit_score": int(pp.get("profit_score") or 0),
+            "profit_grade": str(pp.get("profit_grade") or ""),
+            "profit_label": str(pp.get("profit_label") or ""),
+            "metric_summary": str(pp.get("estimated_upside") or ""),
+            "catalysts": list(pp.get("catalysts") or []),
+            "orderflow_metrics": dict(pp.get("orderflow_metrics") or {}),
+            "dex_url": str(tok.get("dex_url") or (f"https://dexscreener.com/{chain}/{contract}" if contract else "")),
+            "gmgn_url": str(tok.get("gmgn_url") or (f"https://gmgn.ai/sol/token/{contract}" if contract else "")),
+        })
+
+    enriched_all.sort(key=lambda x: x["profit_score"], reverse=True)
+
+    _MEME_ALPHA_CACHE = {
+        "timestamp": now,
+        "signals": enriched_all,
+        "updated_at": updated_at,
+        "fetched_max": candidate_cap,
+    }
+
+    results = enriched_all[:safe_limit]
+    return {
+        "signals": results,
+        "total": len(results),
+        "updated_at": updated_at,
+    }

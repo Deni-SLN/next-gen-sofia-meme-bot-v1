@@ -680,10 +680,14 @@ def _compute_profitability_telemetry(tok: dict) -> dict:
     change_24h = float(t.get("price_change_24h") or 0.0)
     change_1m = float(t.get("price_change_1m") or round(change_5m / 3.5, 2))
 
-    holders = max(25, int(t.get("holders") or int(mcap / 280)))
-    top10_pct = float(t.get("top10_pct") if t.get("top10_pct") is not None else round(max(8.5, min(35.0, 26.0 - (liq_usd / 50000.0))), 1))
-    dev_pct = float(t.get("dev_holding_pct") if t.get("dev_holding_pct") is not None else (0.0 if curve == 100 else 1.8))
-    bundle_pct = float(t.get("bundle_pct") if t.get("bundle_pct") is not None else (1.2 if int(t.get("safety_score") or 75) >= 78 else 6.5))
+    raw_holders = t.get("holders")
+    holders = int(raw_holders) if raw_holders is not None else None
+    raw_top10 = t.get("top10_pct")
+    top10_pct = float(raw_top10) if raw_top10 is not None else None
+    raw_dev = t.get("dev_holding_pct")
+    dev_pct = float(raw_dev) if raw_dev is not None else None
+    raw_bundle = t.get("bundle_pct")
+    bundle_pct = float(raw_bundle) if raw_bundle is not None else None
     smart_degens = int(t.get("gmgn_smart_degens") or 2)
     safety = int(t.get("safety_score") or 75)
     has_socials = bool(t.get("has_socials") or t.get("website_url") or t.get("twitter_url") or t.get("telegram_url"))
@@ -699,7 +703,7 @@ def _compute_profitability_telemetry(tok: dict) -> dict:
         factors.append(f"Sweet Spot Curve ({curve}%)")
     elif is_pre_grad_bonding and 85 < curve < 100:
         factors.append(f"Menjelang Migrasi Raydium ({curve}%)")
-    if dev_pct <= 1.0:
+    if dev_pct is not None and dev_pct <= 1.0:
         factors.append("Dev 0% (Clean Supply)")
     if vol_liq_ratio_5m_pct >= 10.0 and change_5m > 0:
         factors.append(f"Velocity Tinggi ({vol_liq_ratio_5m_pct:.0f}% Vol/Liq)")
@@ -732,7 +736,7 @@ def _compute_profitability_telemetry(tok: dict) -> dict:
         and 25 <= curve <= 84
         and buy_pressure_5m_pct >= 60.0
         and change_5m >= 1.0
-        and dev_pct <= 5.0
+        and (dev_pct is None or dev_pct <= 5.0)
         and safety >= 76
     ):
         signal_tag = "GOLDEN_SNIPE"
@@ -810,7 +814,7 @@ def _compute_profitability_telemetry(tok: dict) -> dict:
     return t
 
 
-def _pair_to_token(pair: dict, usd_idr: float, discovery_tag: str = "DexScreener Live") -> dict | None:
+def _pair_to_token(pair: dict, usd_idr: float, discovery_tag: str = "DexScreener Live", verify_curve_onchain: bool = True) -> dict | None:
     base = pair.get("baseToken") or {}
     quote = pair.get("quoteToken") or {}
     base_sym = str(base.get("symbol") or "MEME").strip()
@@ -880,7 +884,7 @@ def _pair_to_token(pair: dict, usd_idr: float, discovery_tag: str = "DexScreener
     age_minutes = round(age_hours * 60.0, 1)
 
     # Bonding curve verification: Query on-chain bonding curve PDA account for pumpfun tokens
-    if is_pre_grad_bonding:
+    if is_pre_grad_bonding and verify_curve_onchain:
         from app.services.token_verifier import get_pumpfun_bonding_curve_onchain
         curve_info = get_pumpfun_bonding_curve_onchain(pair.get("pairAddress") or "")
         if curve_info:
@@ -1036,13 +1040,13 @@ def _pair_to_token(pair: dict, usd_idr: float, discovery_tag: str = "DexScreener
         "buys_1h": buys_1h,
         "sells_1h": sells_1h,
         "bonding_curve_pct": bonding_pct,
-        "holders": max(35, int(mcap / 280)),
-        "top10_pct": round(max(8.5, min(35.0, 26.0 - (liq_usd / 50000.0))), 1),
-        "dev_holding_pct": 0.0 if bonding_pct == 100 else 2.4,
-        "bundle_pct": 1.2 if safety_score >= 78 else 9.5,
-        "lp_burned": liq_usd >= 1800,
-        "mint_revoked": (not is_honeypot) and (safety_score >= 60),
-        "freeze_revoked": (not is_honeypot) and (safety_score >= 50),
+        "holders": None,
+        "top10_pct": None,
+        "dev_holding_pct": None,
+        "bundle_pct": None,
+        "lp_burned": None,
+        "mint_revoked": None,
+        "freeze_revoked": None,
         "safety_score": safety_score,
         "has_socials": has_socials,
         "website_url": website_url,
@@ -1126,7 +1130,7 @@ def fetch_dexscreener_tokens_by_addresses(addresses: list[str], usd_idr: float, 
                     price_usd = float(p.get("priceUsd") or 0.0)
                     if price_usd <= 0:
                         continue
-                    tok = _pair_to_token(p, usd_idr, discovery_tag=discovery_tag)
+                    tok = _pair_to_token(p, usd_idr, discovery_tag=discovery_tag, verify_curve_onchain=False)
                     if not tok:
                         continue
                     # Filter out charity / donation coins
@@ -1525,7 +1529,7 @@ def fetch_dexscreener_search(query: str, limit: int = 20, allow_bonding_curve: b
             continue
         if raw_liq < 500 and not (allow_bonding_curve and ("pump" in dex_id or mcap >= 1500)):
             continue
-        tok = _pair_to_token(p, usd_idr)
+        tok = _pair_to_token(p, usd_idr, verify_curve_onchain=False)
         if not tok:
             continue
         # Exclude charity coins from search results
@@ -2042,9 +2046,11 @@ def live_rug_audit(query: str) -> dict:
     age_hours = float(tok.get("age_hours") or 24.0)
 
     rugcheck_risks: list[str] = []
-    lp_locked_pct = 100.0 if "pump" in launchpad.lower() else (95.0 if liq_usd >= 10000 else 0.0)
-    mint_revoked = True
-    freeze_revoked = True
+    lp_locked_pct = None
+    mint_revoked = None
+    freeze_revoked = None
+    rugcheck_ok = False
+    onchain_rpc_ok = False
     is_pumpfun_standard = "pump" in launchpad.lower() or contract.endswith("pump")
 
     # Extended on-chain telemetry from RugCheck.xyz /v1/tokens/{contract}/report
@@ -2071,18 +2077,65 @@ def live_rug_audit(query: str) -> dict:
     insider_clusters: list[dict] = []
     cluster_risk_level = "LOW"
 
+    dex_paid_info: dict = {
+        "dex_paid": False,
+        "orders_count": 0,
+        "active_boosts": 0,
+        "has_cto": False,
+        "order_types": [],
+        "checked": False,
+    }
+    jupiter_roundtrip: dict = {
+        "status": "unavailable",
+        "can_sell": None,
+        "honeypot_detected": False,
+        "roundtrip_loss_pct": None,
+        "buy_price_impact_pct": None,
+        "sell_price_impact_pct": None,
+        "note": "Simulasi Jupiter hanya tersedia untuk token Solana.",
+    }
+    block0_bundle: dict = {
+        "block0_tx_count": 0,
+        "same_slot_cluster_detected": False,
+        "bundle_risk": "UNKNOWN",
+        "earliest_slot": None,
+        "note": "Pemeriksaan Block-0 bundle hanya tersedia untuk token Solana.",
+    }
+
     if chain.lower() == "solana" and len(contract) >= 32:
         try:
             url = f"https://api.rugcheck.xyz/v1/tokens/{contract}/report"
             req = urllib.request.Request(url, headers=HEADERS)
             with urllib.request.urlopen(req, timeout=8) as resp:
+                if resp.getcode() != 200:
+                    raise ValueError(f"RugCheck HTTP {resp.getcode()}")
                 rc = json.loads(resp.read().decode("utf-8"))
+                rugcheck_ok = True
 
                 # 1. Mint & Freeze Authority (real on-chain fields)
                 mint_auth = rc.get("mintAuthority")
                 freeze_auth = rc.get("freezeAuthority")
-                mint_revoked = mint_auth is None or mint_auth == ""
-                freeze_revoked = freeze_auth is None or freeze_auth == ""
+                if "mintAuthority" in rc:
+                    mint_revoked = mint_auth is None or mint_auth == ""
+                if "freezeAuthority" in rc:
+                    freeze_revoked = freeze_auth is None or freeze_auth == ""
+
+                # 1b. LP locked / burned percentage from RugCheck markets
+                rc_markets = rc.get("markets") or []
+                max_lp_locked = None
+                for m in rc_markets:
+                    lp = m.get("lp") or {}
+                    if lp.get("lpLockedPct") is not None:
+                        try:
+                            pct_val = round(float(lp.get("lpLockedPct")), 2)
+                            if max_lp_locked is None or pct_val > max_lp_locked:
+                                max_lp_locked = pct_val
+                        except (TypeError, ValueError):
+                            pass
+                    elif lp.get("lpBurned"):
+                        max_lp_locked = 100.0
+                if max_lp_locked is not None:
+                    lp_locked_pct = max_lp_locked
 
                 # 2. Token Program & Token-2022 Extension Audit
                 prog = str(rc.get("tokenProgram") or "")
@@ -2228,32 +2281,44 @@ def live_rug_audit(query: str) -> dict:
 
         # 7. Real-time On-Chain Verification via Solana RPC (Anti-Rug & Mint Check)
         try:
-            shield_rpc = getattr(settings, "solana_shield_rpc_url", None) or getattr(settings, "solana_rpc_url", None) or os.environ.get("SOFIA_SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
-            rpc_payload = json.dumps({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "getAccountInfo",
-                "params": [contract, {"encoding": "jsonParsed"}],
-            }).encode("utf-8")
-            shield_req = urllib.request.Request(
-                shield_rpc,
-                data=rpc_payload,
-                headers={"Content-Type": "application/json", "User-Agent": "SofiaMarket-FluxRPC/4.1.3"},
-            )
-            with urllib.request.urlopen(shield_req, timeout=5) as shield_resp:
-                shield_data = json.loads(shield_resp.read().decode("utf-8"))
-                parsed_info = (
-                    shield_data.get("result", {})
-                    .get("value", {})
-                    .get("data", {})
-                    .get("parsed", {})
-                    .get("info", {})
-                )
-                if parsed_info:
-                    onchain_mint = parsed_info.get("mintAuthority")
-                    onchain_freeze = parsed_info.get("freezeAuthority")
-                    mint_revoked = onchain_mint is None or onchain_mint == ""
-                    freeze_revoked = onchain_freeze is None or onchain_freeze == ""
+            from app.services import token_verifier
+
+            mint_check = token_verifier.verify_token_mint_onchain(contract)
+            if isinstance(mint_check, dict) and mint_check.get("is_valid") is True:
+                onchain_rpc_ok = True
+                mint_revoked = bool(mint_check.get("mint_revoked"))
+                freeze_revoked = bool(mint_check.get("freeze_revoked"))
+        except Exception:
+            pass
+
+        # 8. Parallel On-Chain & DEX Verification: DexScreener Paid, Jupiter Roundtrip, Block-0 Bundle
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            from app.services import token_verifier
+
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                fut_dex = executor.submit(token_verifier.check_dexscreener_paid, contract)
+                fut_jup = executor.submit(token_verifier.simulate_jupiter_roundtrip, contract)
+                fut_b0 = executor.submit(token_verifier.detect_block0_bundle_onchain, contract)
+
+                try:
+                    res_dex = fut_dex.result(timeout=8)
+                    if isinstance(res_dex, dict):
+                        dex_paid_info = res_dex
+                except Exception:
+                    pass
+                try:
+                    res_jup = fut_jup.result(timeout=12)
+                    if isinstance(res_jup, dict):
+                        jupiter_roundtrip = res_jup
+                except Exception:
+                    pass
+                try:
+                    res_b0 = fut_b0.result(timeout=8)
+                    if isinstance(res_b0, dict):
+                        block0_bundle = res_b0
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -2282,36 +2347,63 @@ def live_rug_audit(query: str) -> dict:
         wash_trading_flag = True
         wash_trading_note = f"Indikasi Wash Trading / Volume Bot: Volume 24h {vol_to_liq_ratio}x lipat dari likuiditas!"
         rugcheck_risks.append(f"[PERINGATAN] {wash_trading_note}")
-    elif txns_5m_total > 120 and total_holders < 150:
+    elif txns_5m_total > 120 and 0 < total_holders < 150:
         wash_trading_flag = True
         wash_trading_note = "Indikasi Wash Trading: Frekuensi tx 5m tinggi namun jumlah holder sangat sedikit."
         rugcheck_risks.append(f"[PERINGATAN] {wash_trading_note}")
+
+    data_complete = bool(rugcheck_ok or onchain_rpc_ok)
 
     # Anti-Honeypot & Sellability Verification
     sell_blocked_anomaly = buys_5m >= 12 and sells_5m == 0
     has_non_transferable = any("NonTransferable" in x for x in token_2022_extensions)
     has_pausable = any("PausableConfig" in x for x in token_2022_extensions)
+    jup_honeypot = bool(jupiter_roundtrip.get("honeypot_detected"))
     is_honeypot = bool(
         permanent_delegate
         or transfer_hook
         or has_non_transferable
         or has_pausable
-        or not freeze_revoked
+        or (freeze_revoked is False)
         or transfer_fee_pct >= 25.0
         or sell_blocked_anomaly
+        or jup_honeypot
     )
 
+    if not data_complete:
+        rugcheck_risks.append(
+            "[PERINGATAN] Data audit on-chain/RugCheck tidak lengkap (fail-closed: dilarang auto-entry)"
+        )
+    if jup_honeypot:
+        rugcheck_risks.append(
+            f"[BAHAYA] Simulasi Jual Jupiter Gagal (Honeypot Terdeteksi): {jupiter_roundtrip.get('note') or 'Rute jual ditolak oleh Jupiter DEX.'}"
+        )
+    if block0_bundle.get("same_slot_cluster_detected"):
+        b0_count = int(block0_bundle.get("block0_tx_count") or 0)
+        b0_risk = str(block0_bundle.get("bundle_risk") or "MEDIUM").upper()
+        b0_tag = "[BAHAYA]" if b0_risk == "HIGH" else "[PERINGATAN]"
+        rugcheck_risks.append(
+            f"{b0_tag} Terdeteksi Block-0 Bundle On-Chain ({b0_count} tx dalam 1 slot yang sama, Risiko: {b0_risk}): Indikasi sniper/dev melakukan bundling pembelian di blok awal."
+        )
     if sell_blocked_anomaly:
         rugcheck_risks.append(
             f"[BAHAYA] Indikasi Honeypot Aktif: Terdeteksi {buys_5m} transaksi beli tetapi 0 transaksi jual dalam 5 menit terakhir (penjualan diblokir)!"
         )
-    if not mint_revoked:
+    if mint_revoked is False:
         rugcheck_risks.append(
             "[BAHAYA] Mint Authority Masih Aktif: Developer dapat mencetak token baru tanpa batas dan menguras likuiditas pool!"
         )
-    if not freeze_revoked:
+    elif mint_revoked is None:
+        rugcheck_risks.append(
+            "[PERINGATAN] Status Mint Authority belum dapat diverifikasi on-chain (fail-closed)."
+        )
+    if freeze_revoked is False:
         rugcheck_risks.append(
             "[BAHAYA] Freeze Authority Masih Aktif: Developer dapat membekukan wallet pembeli sehingga koin tidak bisa dijual (Honeypot Selektif)!"
+        )
+    elif freeze_revoked is None:
+        rugcheck_risks.append(
+            "[PERINGATAN] Status Freeze Authority belum dapat diverifikasi on-chain (fail-closed)."
         )
     if creator_rugged_count > 0:
         rugcheck_risks.append(
@@ -2328,17 +2420,19 @@ def live_rug_audit(query: str) -> dict:
     rugcheck_risks = dedup_risks
 
     # Realistic multi-factor score (Contract + Liquidity Depth + Holder Concentration + Cluster Risk)
-    contract_clean = (
-        mint_revoked
-        and freeze_revoked
+    # Fail-closed: mint_revoked and freeze_revoked MUST be explicitly True (never treat None as revoked)
+    contract_clean = bool(
+        data_complete
+        and (mint_revoked is True)
+        and (freeze_revoked is True)
         and not permanent_delegate
         and not transfer_hook
         and not is_honeypot
     )
     score = 88
-    if not mint_revoked:
+    if mint_revoked is not True:
         score -= 35
-    if not freeze_revoked:
+    if freeze_revoked is not True:
         score -= 25
     if permanent_delegate or transfer_hook or is_honeypot:
         score -= 40
@@ -2364,8 +2458,13 @@ def live_rug_audit(query: str) -> dict:
         score -= 6
     min_floor = 58 if contract_clean else 10
     safety_score = max(min_floor, min(95, score))
+    if not data_complete:
+        safety_score = min(safety_score, 30)
+        contract_clean = False
     if is_honeypot:
         verdict = "BAHAYA HONEYPOT • JANGAN BELI (PENJUALAN RAWAN TERKUNCI)"
+    elif not data_complete:
+        verdict = "DATA AUDIT TIDAK LENGKAP (FAIL-CLOSED • DILARANG AUTO-ENTRY)"
     elif not contract_clean:
         verdict = "KONTRAK BERBAHAYA (MINT/FREEZE/HOOK AKTIF)"
     elif safety_score >= 75 and liq_usd >= 30000 and cluster_risk_level != "HIGH":
@@ -2471,6 +2570,7 @@ def live_rug_audit(query: str) -> dict:
         "wash_trading_note": wash_trading_note,
         "safety_score": safety_score,
         "contract_clean": contract_clean,
+        "data_complete": data_complete,
         "verdict": verdict,
         "is_pumpfun_standard": is_pumpfun_standard,
         "pumpfun_warning": (
@@ -2480,7 +2580,7 @@ def live_rug_audit(query: str) -> dict:
         ),
         "mint_revoked": mint_revoked,
         "freeze_revoked": freeze_revoked,
-        "lp_burned": tok["lp_burned"],
+        "lp_burned": (lp_locked_pct >= 90.0) if lp_locked_pct is not None else tok.get("lp_burned"),
         "lp_locked_pct": lp_locked_pct,
         "honeypot": is_honeypot,
         "token_program": token_program_label,
@@ -2501,6 +2601,12 @@ def live_rug_audit(query: str) -> dict:
         "graph_insiders_detected": graph_insiders_detected,
         "insider_clusters": insider_clusters,
         "cluster_risk_level": cluster_risk_level,
+        "dex_paid": bool(dex_paid_info.get("dex_paid", False)),
+        "dex_orders_count": int(dex_paid_info.get("orders_count", 0)),
+        "dex_has_cto": bool(dex_paid_info.get("has_cto", False)),
+        "dex_order_types": list(dex_paid_info.get("order_types") or []),
+        "jupiter_roundtrip": jupiter_roundtrip,
+        "block0_bundle": block0_bundle,
         "pumpfun_safe_checklist": pumpfun_safe_checklist,
         "position_sizing": {
             "max_position_pct": max_pos_pct,

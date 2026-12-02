@@ -31,8 +31,10 @@ ENV/
 .env.development.local
 .env.test.local
 .env.production.local
+env.local.download
 *.pem
 *.key
+*.jsonl
 
 # SQLite & local databases
 *.db

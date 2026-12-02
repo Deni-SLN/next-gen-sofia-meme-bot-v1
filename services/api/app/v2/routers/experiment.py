@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Query, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import select
 
+from app.core.security import get_current_user
 from app.db.session import get_db
 from app.db.models import Trade
 from app.v2.services.paper_experiment import ThreeStrategyExperiment
@@ -18,7 +19,7 @@ from app.v2.feedback.lifecycle_aggregator import LifecycleAggregator
 from app.v2.feedback.paired_bootstrap import PairedStatisticalEngine
 from app.v2.feedback.optimizer import ParameterOptimizer
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
 @router.get("/scorecard")
